@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Hearth
+Comment=Video-Hintergrund mit Ton für COSMIC
+Exec=/usr/bin/hearth
+Icon=hearth
+Terminal=false
+Categories=AudioVideo;Video;Player;
+Keywords=Wallpaper;Hintergrund;Video;Ambient;YouTube;
