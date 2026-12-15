@@ -1,29 +1,34 @@
 #!/bin/bash
 set -eu
 bash compile.sh
+/usr/bin/python3 artwork.py
 d=$(mktemp -d)
 trap 'rm -rf "$d"' EXIT
 chmod 755 "$d"
 mkdir -p "$d/DEBIAN"
 cat > "$d/DEBIAN/control" <<'EOF'
 Package: hearth-wallpaper
-Version: 0.1.0-1
+Version: 1.0.0-1
 Architecture: amd64
 Section: video
 Priority: optional
 Maintainer: Hearth Project <368556836+LabDeutschland@users.noreply.github.com>
 Depends: python3, python3-venv, python3-gi, gir1.2-gtk-3.0, libmpv2, libegl1, libwayland-client0, libwayland-egl1, libc6 (>= 2.38)
 Recommends: libegl-mesa0, libgl1-mesa-dri
-Description: Hearth - Video-Hintergrund mit Ton fuer COSMIC
- GTK controller and modified mpvpaper for Wayland layer shell.
+Description: Hearth - video wallpapers with sound for COSMIC
+ Bilingual GTK controller with a modified mpvpaper player for Wayland.
 EOF
 install -Dm755 build/player "$d/usr/lib/hearth/player"
 install -Dm755 hearth.py "$d/usr/lib/hearth/hearth.py"
-install -m644 alpine.* "$d/usr/lib/hearth/"
+install -m644 alpine.mp4 alpine.png preferences.py strings_hearth.py "$d/usr/lib/hearth/"
+install -Dm644 build/icons/256x256/apps/hearth.png "$d/usr/lib/hearth/hearth.png"
+install -d "$d/usr/lib/hearth/flags"
+install -m644 build/flags/{gb,de}.png "$d/usr/lib/hearth/flags/"
 mkdir -p "$d/usr/bin"
 ln -s ../lib/hearth/hearth.py "$d/usr/bin/hearth"
 install -Dm644 hearth.desktop "$d/usr/share/applications/hearth.desktop"
 install -Dm644 hearth.svg "$d/usr/share/icons/hicolor/scalable/apps/hearth.svg"
+cp -r build/icons/* "$d/usr/share/icons/hicolor/"
 install -Dm644 engine/LICENSE "$d/usr/share/doc/hearth-wallpaper/copyright"
-install -m644 README.md "$d/usr/share/doc/hearth-wallpaper/"
-dpkg-deb --root-owner-group -Zxz --build "$d" ../Hearth-0.1.0-amd64.deb
+install -m644 README.md README.de.md "$d/usr/share/doc/hearth-wallpaper/"
+dpkg-deb --root-owner-group -Zxz --build "$d" ../Hearth-1.0.0-amd64.deb

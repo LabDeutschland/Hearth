@@ -1,35 +1,56 @@
 #!/usr/bin/python3
-import gi, os, re, signal, subprocess, threading
+import os
+import re
+import signal
+import subprocess
+import threading
 from pathlib import Path
 from urllib.parse import urlsplit, parse_qs
-gi.require_version("Gtk","3.0")
-gi.require_version("Gdk","3.0")
-from gi.repository import Gtk, Gdk, GLib, GdkPixbuf
 
+import gi
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+gi.require_version("GdkPixbuf", "2.0")
+from gi.repository import GLib
+if __name__ == "__main__":
+    GLib.set_prgname("hearth")
+    GLib.set_application_name("Hearth")
+from gi.repository import Gtk, Gdk, GdkPixbuf
+
+from preferences import LANGUAGES, Preferences
+from strings_hearth import TEXT
+
+VERSION = "1.0.0"
 ROOT = Path(__file__).resolve().parent
-ENV = Path.home()/".local/share/hearth/youtube"
-DEMO = ROOT/"alpine.mp4"
+ENV = Path.home() / ".local/share/hearth/youtube"
+DEMO = ROOT / "alpine.mp4"
+
 
 def source(value):
-    value=value.strip()
+    value = value.strip()
     if value.startswith("/"):
-        file=Path(value)
-        if file.is_file() and file.suffix.lower() in (".mp4",".mkv",".webm",".mov",".m4v"):
+        file = Path(value)
+        if file.is_file() and file.suffix.lower() in (".mp4", ".mkv", ".webm", ".mov", ".m4v"):
             return value
-        raise ValueError("Bitte eine vorhandene Videodatei auswählen.")
-    url=urlsplit(value)
-    key=None
-    if url.scheme=="https":
-        if url.hostname=="youtu.be":
-            key=url.path.strip("/")
-        elif url.hostname in ("youtube.com","www.youtube.com","m.youtube.com","music.youtube.com"):
-            if url.path=="/watch":
-                key=parse_qs(url.query).get("v",[""])[0]
-            elif url.path.startswith(("/live/","/shorts/","/embed/")):
-                key=url.path.strip("/").split("/")[-1]
-    if not key or not re.fullmatch(r"[a-zA-Z0-9_-]{11}",key):
-        raise ValueError("Bitte einen YouTube-Videolink mit https:// einfügen.")
-    return "https://www.youtube.com/watch?v="+key
+        raise ValueError("bad_file")
+    try:
+        url = urlsplit(value)
+        host = url.hostname
+    except ValueError:
+        raise ValueError("bad_url") from None
+    key = None
+    if url.scheme == "https":
+        if host == "youtu.be":
+            key = url.path.strip("/")
+        elif host in ("youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com"):
+            if url.path == "/watch":
+                key = parse_qs(url.query).get("v", [""])[0]
+            elif url.path.startswith(("/live/", "/shorts/", "/embed/")):
+                key = url.path.strip("/").split("/")[-1]
+    if not key or not re.fullmatch(r"[a-zA-Z0-9_-]{11}", key):
+        raise ValueError("bad_url")
+    return "https://www.youtube.com/watch?v=" + key
+
 
 def command(value, volume, loop, quality):
     opts=["volume="+str(volume),"loop-file="+("inf" if loop else "no"),
@@ -49,224 +70,435 @@ def setup():
     for name in ("yt-dlp","deno"):
         subprocess.run([str(ENV/"bin"/name),"--version"],check=True,stdout=subprocess.DEVNULL)
 
-CSS=b"""
-window,dialog {background:#151922;color:#f6eee5}
-#body label {color:#e6e9ef}
-#body #title {font-size:26px;font-weight:800;color:#ffbb83}
-#body #small {color:#b4bdce;font-size:13px}
-#body button,#body entry {border:1px solid #394150;border-radius:9px;background-image:none;background-color:#242a36;color:#f9f5ef;box-shadow:none;text-shadow:none;padding:8px 13px}
+
+CSS = b"""
+#hearth {background-color:#141923;color:#f6eee5}
+#body label {color:#ebeff7}
+#body #title {font-size:25px;font-weight:800;color:#ffbb83}
+#body #version {color:#99a8bf;font-size:13px;font-weight:600}
+#body #caption {font-size:14px;font-weight:600}
+#body button, #body entry {border:1px solid #394150;border-radius:9px;background-image:none;background-color:#242a36;color:#f9f5ef;box-shadow:none;text-shadow:none;padding:7px 12px}
 #body button:hover {background-color:#354052}
-#body button:disabled label {color:#7d8798}
-#body #start {background:#ffb579;border-color:#ffb579}
+#body button:disabled label {color:#8390a3}
+#body button.lang {padding:5px 9px;background-color:#191f2a}
+#body button.lang label {color:#bfc9d7;font-size:13px}
+#body button.lang:hover {background-color:#2d3542}
+#body button.lang:checked {background-color:#382c28;border-color:#eaa46d}
+#body button.lang:checked label {color:#ffcb9f;font-weight:bold}
+#body #start {background-color:#ffb579;border-color:#ffb579}
 #body #start label {color:#291809;font-weight:bold}
-#body #start:hover {background:#ffca9d}
-#body highlight {background:#ffb579}
-#body #status {color:#ffcb9f}
+#body #start:hover {background-color:#ffca9d}
+#body #start:disabled {background-color:#a17a60;border-color:#a17a60}
+#body highlight, #body check:checked {background-image:none;background-color:#ffb579;color:#271c17}
+#body entry:focus {border-color:#ffb579}
+#body entry image {color:#b9c3d4}
+#body scale slider {background-image:none;background-color:#ffbf88;border-color:#312a27}
+#body scale value {color:#ebeff7}
+#body #status {color:#ffcb9f;font-size:13px}
+#body #software label {color:#bdc8da;font-size:13px}
+#body #diagnostics {padding:6px 9px}
+#body separator {background-color:#313c4b}
 """
+
+
+def artwork(name, width, height):
+    # Installed packages include prerendered PNGs. Source checkouts use the SVGs.
+    path = ROOT / (name + ".png")
+    if not path.is_file():
+        path = ROOT / (name + ".svg")
+    return GdkPixbuf.Pixbuf.new_from_file_at_scale(str(path), width, height, True)
+
+
 class Hearth(Gtk.Window):
     def __init__(self):
-        super().__init__(title="Hearth  •  0.1")
-        self.set_icon_name("hearth")
-        self.set_default_size(546,-1)
+        super().__init__(title="Hearth  •  " + VERSION)
+        self.set_name("hearth")
+        self.set_icon(artwork("hearth", 128, 128))
+        self.set_default_size(546, -1)
         self.set_position(Gtk.WindowPosition.CENTER)
-        style=Gtk.CssProvider()
+        style = Gtk.CssProvider()
         style.load_from_data(CSS)
-        Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(),style,800)
-        self.proc=None
-        self.busy=False
-        self.log=[]
-        box=Gtk.Box(orientation=Gtk.Orientation.VERTICAL,spacing=13,margin=21)
+        Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), style, 800)
+
+        self.prefs = Preferences()
+        self.proc = None
+        self.pending_source = None
+        self.paused = False
+        self.busy = False
+        self.save_error = False
+        self.log = []
+        self.translatable = []
+        self.lang_buttons = {}
+        self.status_key = "ready"
+        self.status_args = {}
+        self.updating = False
+        self.make_controls()
+        if self.prefs.last_video:
+            self.entry.set_text(self.prefs.last_video)
+            self.status_key = "restored"
+            if self.prefs.last_video.startswith("/") and not Path(self.prefs.last_video).is_file():
+                self.status_key = "missing"
+        self.render_language()
+        self.controls(False)
+        self.connect("delete-event", self.close_app)
+
+    def make_controls(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, margin=21)
         box.set_name("body")
         self.add(box)
+
         def row():
-            r=Gtk.Box(spacing=9)
+            r = Gtk.Box(spacing=10)
             box.add(r)
             return r
-        def button(r,title,fn,expand=False):
-            b=Gtk.Button(label=title)
-            b.connect("clicked",lambda _:fn())
-            r.pack_start(b,expand,expand,0)
+
+        def button(r, key, callback, expand=False):
+            b = Gtk.Button()
+            self.translatable.append((b.set_label, key))
+            b.connect("clicked", lambda _: callback())
+            r.pack_start(b, expand, expand, 0)
             return b
-        def label(r,t,name="small"):
-            a=Gtk.Label(label=t,xalign=0)
-            a.set_name(name)
-            r.pack_start(a,True,True,0)
-            return a
-        r=row()
-        label(r,"Hearth","title")
-        button(r,"Diagnose",self.details)
-        pic=GdkPixbuf.Pixbuf.new_from_file_at_scale(str(ROOT/"alpine.png"),504,-1,True)
-        box.add(Gtk.Image.new_from_pixbuf(pic.new_subpixbuf(0,43,504,174)))
-        r=row()
-        label(r,"Alpenabend  ·  Schnee und Wind")
-        button(r,"Testfilm starten",self.demo)
-        self.entry=Gtk.Entry(placeholder_text="YouTube-Link einfügen oder Datei auswählen")
-        self.entry.connect("activate",lambda _:self.play())
-        r=row()
-        r.pack_start(self.entry,True,True,0)
-        button(r,"Datei …",self.browse)
-        r=row()
-        self.loop=Gtk.CheckButton(label="Endlosschleife",active=True)
-        r.add(self.loop)
-        label(r,"   YouTube bis")
-        self.quality=Gtk.ComboBoxText()
-        for q in ["720","1080","1440","2160"]:
-            self.quality.append(q,q+"p")
+
+        def label(r, key, expand=False):
+            widget = Gtk.Label(xalign=0)
+            self.translatable.append((widget.set_text, key))
+            r.pack_start(widget, expand, expand, 0)
+            return widget
+
+        header = row()
+        header.add(Gtk.Image.new_from_pixbuf(artwork("hearth", 42, 42)))
+        title = Gtk.Label(label="Hearth")
+        title.set_name("title")
+        header.add(title)
+        version = Gtk.Label(label="1.0", xalign=0)
+        version.set_name("version")
+        header.pack_start(version, True, True, 0)
+        for code, (name, flag) in LANGUAGES.items():
+            b = Gtk.ToggleButton()
+            b.get_style_context().add_class("lang")
+            content = Gtk.Box(spacing=7)
+            content.add(Gtk.Image.new_from_pixbuf(artwork("flags/" + flag, 25, 15)))
+            content.add(Gtk.Label(label=name))
+            b.add(content)
+            b.get_accessible().set_name(name)
+            b.set_tooltip_text(name)
+            b.connect("toggled", self.select_language, code)
+            header.add(b)
+            self.lang_buttons[code] = b
+
+        pic = GdkPixbuf.Pixbuf.new_from_file_at_scale(str(ROOT / "alpine.png"), 504, -1, True)
+        box.add(Gtk.Image.new_from_pixbuf(pic.new_subpixbuf(0, 31, 504, 197)))
+        r = row()
+        label(r, "demo_name", True).set_name("caption")
+        self.demo_button = button(r, "demo", self.demo)
+
+        r = row()
+        self.entry = Gtk.Entry()
+        self.entry.connect("activate", lambda _: self.play())
+        self.entry.connect("icon-release", self.clear_entry)
+        self.entry.connect("changed", self.update_clear)
+        r.pack_start(self.entry, True, True, 0)
+        self.file_button = button(r, "file", self.browse)
+
+        r = row()
+        self.loop = Gtk.CheckButton(active=True)
+        self.translatable.append((self.loop.set_label, "loop"))
+        r.pack_start(self.loop, True, True, 0)
+        self.loop.set_halign(Gtk.Align.START)
+        label(r, "quality")
+        self.quality = Gtk.ComboBoxText()
+        for q in ["720", "1080", "1440", "2160"]:
+            self.quality.append(q, q + "p")
         self.quality.set_active(1)
         r.add(self.quality)
-        r=row()
-        r.add(Gtk.Label(label="Ton"))
-        self.level=Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL,0,100,1)
+
+        r = row()
+        label(r, "volume")
+        self.level = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 1)
         self.level.set_value(30)
         self.level.set_value_pos(Gtk.PositionType.RIGHT)
-        self.level.connect("value-changed",lambda s:self.send(int(s.get_value())))
-        r.pack_start(self.level,True,True,0)
-        r=row()
-        button(r,"Hintergrund starten",self.play,True).set_name("start")
-        self.pause=button(r,"Pause",self.toggle)
-        self.end=button(r,"Stopp",self.stop)
-        self.status=label(row(),"Bereit  ·  Minimieren lässt den Hintergrund weiterlaufen.","status")
-        self.status.set_line_wrap(True)
-        self.status.set_max_width_chars(54)
-        self.soft=Gtk.CheckButton(label="Softwaremodus bei schwarzem Bild (höhere CPU-Last)")
-        box.add(self.soft)
-        self.controls(False)
-        self.connect("delete-event",self.close_app)
+        self.level.connect("value-changed", lambda s: self.send(int(s.get_value())))
+        r.pack_start(self.level, True, True, 0)
 
-    def controls(self,on):
+        r = row()
+        self.start = button(r, "play", self.play, True)
+        self.start.set_name("start")
+        self.pause = Gtk.Button()
+        self.pause.connect("clicked", lambda _: self.toggle())
+        r.add(self.pause)
+        self.end = button(r, "stop", self.stop)
+        self.status = Gtk.Label(xalign=0)
+        self.status.set_name("status")
+        self.status.set_line_wrap(True)
+        self.status.set_max_width_chars(55)
+        box.add(self.status)
+        box.add(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
+        r = row()
+        self.soft = Gtk.CheckButton()
+        self.soft.set_name("software")
+        self.translatable.append((self.soft.set_label, "software"))
+        self.soft.set_halign(Gtk.Align.START)
+        r.pack_start(self.soft, True, True, 0)
+        button(r, "diagnostics", self.details).set_name("diagnostics")
+
+    def tr(self, key):
+        return TEXT[self.prefs.language][key]
+
+    def render_language(self):
+        self.updating = True
+        try:
+            for code, button in self.lang_buttons.items():
+                button.set_active(self.prefs.language == code)
+        finally:
+            self.updating = False
+        for setter, key in self.translatable:
+            setter(self.tr(key))
+        self.entry.set_placeholder_text(self.tr("source"))
+        self.entry.get_accessible().set_name(self.tr("source"))
+        self.quality.get_accessible().set_name(self.tr("quality"))
+        self.level.get_accessible().set_name(self.tr("volume"))
+        self.update_clear()
+        self.refresh_pause()
+        self.render_status()
+
+    def select_language(self, button, code):
+        if self.updating:
+            return
+        if code != self.prefs.language:
+            self.prefs.language = code
+            self.persist()
+        self.render_language()
+
+    def persist(self):
+        try:
+            self.prefs.save()
+            self.save_error = False
+        except OSError as exc:
+            self.save_error = True
+            self.log.append(str(exc))
+        self.render_status()
+
+    def update_clear(self, *_):
+        pos = Gtk.EntryIconPosition.SECONDARY
+        visible = bool(self.entry.get_text() or self.prefs.last_video)
+        self.entry.set_icon_from_icon_name(pos, "edit-clear-symbolic" if visible else None)
+        if visible:
+            self.entry.set_icon_tooltip_text(pos, self.tr("clear"))
+            self.entry.set_icon_activatable(pos, True)
+
+    def clear_entry(self, entry, position, event):
+        if position != Gtk.EntryIconPosition.SECONDARY:
+            return
+        self.pending_source = None
+        self.prefs.last_video = ""
+        self.persist()
+        entry.set_text("")
+        self.update_clear()
+        self.show_status("forgot")
+        entry.grab_focus()
+
+    def show_status(self, key, **kwargs):
+        self.status_key, self.status_args = key, kwargs
+        self.render_status()
+
+    def render_status(self):
+        message = self.tr(self.status_key).format(**self.status_args)
+        if self.save_error:
+            message += "\n" + self.tr("unsaved")
+        self.status.set_text(message)
+
+    def refresh_pause(self):
+        self.pause.set_label(self.tr("resume" if self.paused else "pause"))
+
+    def controls(self, on):
+        self.paused = False
         self.pause.set_sensitive(on)
         self.end.set_sensitive(on)
-        self.pause.set_label("Pause")
+        self.refresh_pause()
+        for widget in (self.entry, self.start, self.demo_button, self.file_button):
+            widget.set_sensitive(not self.busy)
 
     def browse(self):
-        d=Gtk.FileChooserNative.new("Video auswählen",self,Gtk.FileChooserAction.OPEN,"Öffnen","Abbrechen")
-        if d.run()==Gtk.ResponseType.ACCEPT:
-            self.entry.set_text(d.get_filename())
-        d.destroy()
+        dialog = Gtk.FileChooserNative.new(self.tr("choose"), self, Gtk.FileChooserAction.OPEN,
+                                           self.tr("open"), self.tr("cancel"))
+        if dialog.run() == Gtk.ResponseType.ACCEPT:
+            filename = dialog.get_filename()
+            if filename:
+                self.entry.set_text(filename)
+        dialog.destroy()
 
     def demo(self):
         self.play(str(DEMO))
 
-    def play(self,value=None):
-        if self.busy:return
-        try:value=source(value or self.entry.get_text())
-        except ValueError as exc:
-            self.status.set_text(str(exc));return
-        if not os.getenv("WAYLAND_DISPLAY"):
-            self.status.set_text("Bitte in einer COSMIC-Wayland-Sitzung starten.");return
-        if value.startswith("https:") and not all((ENV/"bin"/n).is_file() for n in ("yt-dlp","deno")):
-            self.install(value);return
-        self.stop()
-        self.log=[]
-        env=os.environ.copy()
-        env["PATH"]=str(ENV/"bin")+":"+env["PATH"]
-        args=command(value,int(self.level.get_value()),self.loop.get_active(),self.quality.get_active_id())
-        if self.soft.get_active():
-            env["LIBGL_ALWAYS_SOFTWARE"]="1"
-            mesa="/usr/share/glvnd/egl_vendor.d/50_mesa.json"
-            if Path(mesa).exists():env["__EGL_VENDOR_LIBRARY_FILENAMES"]=mesa
-            args[4]=args[4].replace("hwdec=auto-safe","hwdec=no")
+    def play(self, value=None):
+        if self.busy:
+            return
         try:
-            p=subprocess.Popen(args,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,
-                               env=env,start_new_session=True)
+            value = source(value or self.entry.get_text())
+        except ValueError as exc:
+            self.show_status("bad_file" if str(exc) == "bad_file" else "bad_url")
+            return
+        if not os.getenv("WAYLAND_DISPLAY"):
+            self.show_status("no_wayland")
+            return
+        if value.startswith("https:") and not all((ENV / "bin" / n).is_file() for n in ("yt-dlp", "deno")):
+            self.install(value)
+            return
+        self.stop()
+        self.log = []
+        env = os.environ.copy()
+        env["PATH"] = str(ENV / "bin") + ":" + env.get("PATH", os.defpath)
+        args = command(value, int(self.level.get_value()), self.loop.get_active(), self.quality.get_active_id())
+        if self.soft.get_active():
+            env["LIBGL_ALWAYS_SOFTWARE"] = "1"
+            mesa = "/usr/share/glvnd/egl_vendor.d/50_mesa.json"
+            if Path(mesa).exists():
+                env["__EGL_VENDOR_LIBRARY_FILENAMES"] = mesa
+            args[4] = args[4].replace("hwdec=auto-safe", "hwdec=no")
+        try:
+            p = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                 stderr=subprocess.STDOUT, env=env, start_new_session=True)
         except OSError as exc:
-            self.status.set_text(str(exc));return
-        self.proc=p
+            self.log.append(str(exc))
+            self.show_status("launch_error")
+            return
+        self.proc = p
+        self.pending_source = None if value == str(DEMO) else value
         self.controls(True)
-        self.status.set_text("Lade Video …")
-        threading.Thread(target=self.monitor,args=(p,),daemon=True).start()
+        self.show_status("loading")
+        threading.Thread(target=self.monitor, args=(p,), daemon=True).start()
 
-    def monitor(self,p):
+    def monitor(self, p):
         for line in p.stdout:
-            s=line.decode(errors="replace").strip()
+            s = line.decode(errors="replace").strip()
             if "HEARTH_READY" in s:
-                GLib.idle_add(self.ready,p)
+                GLib.idle_add(self.ready, p)
             elif s and self.proc is p:
-                self.log=(self.log+[s[-500:]])[-35:]
-        GLib.idle_add(self.finished,p,p.wait())
+                self.log = (self.log + [s[-500:]])[-35:]
+        GLib.idle_add(self.finished, p, p.wait())
 
-    def ready(self,p):
-        if self.proc is p:
-            self.status.set_text("Wiedergabe aktiv  ·  Zum Weiterhören minimieren.")
+    def ready(self, p):
+        if self.proc is not p:
+            return
+        # The player also emits READY on resume and loop. Save once per successful start.
+        if self.pending_source is not None:
+            self.prefs.last_video = self.pending_source
+            self.pending_source = None
+            self.persist()
+            self.update_clear()
+        if not self.paused:
+            self.show_status("playing")
 
-    def finished(self,p,code):
+    def finished(self, p, code):
         if self.proc is p:
-            self.proc=None
+            self.proc = None
+            self.pending_source = None
             self.controls(False)
-            self.status.set_text("Wiedergabe beendet." if code==0 else f"Start oder Wiedergabe fehlgeschlagen ({code}). Siehe Diagnose.")
+            if code == 0:
+                self.show_status("ended")
+            else:
+                self.show_status("failed", code=code)
 
-    def send(self,n):
+    def send(self, n):
         if self.proc:
             try:
                 self.proc.stdin.write(bytes([n]))
                 self.proc.stdin.flush()
-            except OSError:pass
+            except OSError:
+                pass
 
     def toggle(self):
-        pause=self.pause.get_label()=="Pause"
-        self.send(101 if pause else 102)
-        self.pause.set_label("Weiter" if pause else "Pause")
-        self.status.set_text("Pausiert." if pause else "Wiedergabe aktiv.")
+        if not self.proc:
+            return
+        self.paused = not self.paused
+        self.send(101 if self.paused else 102)
+        self.refresh_pause()
+        self.show_status("paused" if self.paused else "playing")
 
     def stop(self):
-        p,self.proc=self.proc,None
+        p, self.proc = self.proc, None
+        self.pending_source = None
         if p:
-            try:os.killpg(p.pid,signal.SIGTERM)
-            except ProcessLookupError:pass
-            try:p.wait(timeout=.6)
+            try:
+                os.killpg(p.pid, signal.SIGTERM)
+                p.wait(timeout=.6)
+            except ProcessLookupError:
+                pass
             except subprocess.TimeoutExpired:
-                try:os.killpg(p.pid,signal.SIGKILL)
-                except ProcessLookupError:pass
+                try:
+                    os.killpg(p.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
             self.controls(False)
-            self.status.set_text("Gestoppt  ·  Standardhintergrund aktiv.")
+            self.show_status("stopped")
 
-    def close_app(self,*args):
-        if self.busy:return True
+    def close_app(self, *args):
+        if self.busy:
+            return True
         self.stop()
         Gtk.main_quit()
         return False
 
-    def install(self,url=None):
-        if self.busy:return
-        d=Gtk.MessageDialog(transient_for=self,modal=True,buttons=Gtk.ButtonsType.OK_CANCEL,
-                            text="YouTube-Unterstützung einrichten oder aktualisieren?")
-        d.format_secondary_text("Hearth installiert yt-dlp, Deno und Abhängigkeiten über PyPI in ~/.local/share/hearth/youtube. Dafür sind Internet und zusätzlicher Speicher nötig. Keine Administratorrechte erforderlich.")
-        ok=d.run()==Gtk.ResponseType.OK
-        d.destroy()
-        if not ok:return
+    def install(self, url=None):
+        if self.busy:
+            return
+        dialog = Gtk.MessageDialog(transient_for=self, modal=True, buttons=Gtk.ButtonsType.NONE,
+                                   text=self.tr("confirm"))
+        dialog.add_buttons(self.tr("cancel"), Gtk.ResponseType.CANCEL,
+                           self.tr("install"), Gtk.ResponseType.OK)
+        dialog.format_secondary_text(self.tr("explain"))
+        ok = dialog.run() == Gtk.ResponseType.OK
+        dialog.destroy()
+        if not ok:
+            return
         self.stop()
-        self.busy=True
-        self.status.set_text("Installiere YouTube-Unterstützung … Bitte warten.")
-        def worker():
-            try:setup()
-            except Exception as exc:GLib.idle_add(self.installed,url,str(exc))
-            else:GLib.idle_add(self.installed,url,None)
-        threading.Thread(target=worker,daemon=True).start()
+        self.busy = True
+        self.controls(False)
+        self.show_status("installing")
 
-    def installed(self,url,error):
-        self.busy=False
+        def worker():
+            try:
+                setup()
+            except Exception as exc:
+                GLib.idle_add(self.installed, url, str(exc))
+            else:
+                GLib.idle_add(self.installed, url, None)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def installed(self, url, error):
+        self.busy = False
+        self.controls(False)
         if error:
             self.log.append(error)
-            self.status.set_text("Einrichtung fehlgeschlagen. Siehe Diagnose.")
-        elif url:self.play(url)
-        else:self.status.set_text("YouTube-Unterstützung aktualisiert.")
+            self.show_status("install_error")
+        elif url:
+            self.play(url)
+        else:
+            self.show_status("installed")
 
     def details(self):
-        d=Gtk.Dialog(title="Hearth · Diagnose",transient_for=self,modal=True)
-        d.add_buttons("YouTube einrichten / aktualisieren",1,"Schließen",0)
-        view=Gtk.TextView(editable=False,wrap_mode=Gtk.WrapMode.WORD_CHAR)
-        info=[k+" = "+os.getenv(k,"–") for k in ("XDG_CURRENT_DESKTOP","XDG_SESSION_TYPE","WAYLAND_DISPLAY")]
-        view.get_buffer().set_text("\n".join(info+["","Vor dem Teilen auf persönliche Daten prüfen."]+self.log))
-        scroll=Gtk.ScrolledWindow()
-        scroll.set_size_request(520,300)
+        dialog = Gtk.Dialog(title="Hearth · " + self.tr("diagnostics"), transient_for=self, modal=True)
+        dialog.add_buttons(self.tr("update"), 1, self.tr("close"), 0)
+        dialog.set_response_sensitive(1, not self.busy)
+        view = Gtk.TextView(editable=False, wrap_mode=Gtk.WrapMode.WORD_CHAR)
+        info = ["Hearth " + VERSION] + [k + " = " + os.getenv(k, "–") for k in
+                                       ("XDG_CURRENT_DESKTOP", "XDG_SESSION_TYPE", "WAYLAND_DISPLAY")]
+        view.get_buffer().set_text("\n".join(info + ["", self.tr("privacy")] + self.log))
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_size_request(520, 300)
         scroll.add(view)
-        d.get_content_area().add(scroll)
-        d.show_all()
-        result=d.run()
-        d.destroy()
-        if result==1:self.install()
+        dialog.get_content_area().add(scroll)
+        dialog.show_all()
+        result = dialog.run()
+        dialog.destroy()
+        if result == 1:
+            self.install()
 
-if __name__=="__main__":
-    window=Hearth()
+
+if __name__ == "__main__":
+    Gdk.set_program_class("hearth")
+    Gtk.Window.set_default_icon_name("hearth")
+    window = Hearth()
     window.show_all()
     Gtk.main()

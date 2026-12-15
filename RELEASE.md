@@ -1,5 +1,9 @@
-Hearth 0.1.0 · Public beta for Pop!_OS 24.04 amd64 with COSMIC and Wayland
+# Hearth 1.0.0
 
-Play local videos or public YouTube links as your wallpaper with sound. Includes a winter demo, volume and pause controls, looping and a software rendering option. The interface is in German. YouTube support requires a separate download on first use.
+- English is the initial interface language. Select German or English with a flag button without restarting playback.
+- Hearth remembers the last successfully started local video or YouTube link. It restores the input on launch. Playback starts manually. The demo and failed playback attempts do not replace the saved video.
+- The clear icon forgets the stored video. The file itself stays untouched.
+- The original house and flame icon appears in the window. The package supplies scalable and raster icons and a matching Wayland app ID.
+- The package upgrades 0.1.0 in place. The playback engine and the existing user-local YouTube environment are unchanged.
 
-Download the .deb and SHA256SUMS. See the [English](https://github.com/LabDeutschland/Hearth/blob/v0.1.0/README.md) or [German](https://github.com/LabDeutschland/Hearth/blob/v0.1.0/README.de.md) instructions for verification and installation.
+See [English](README.md) or [Deutsch](README.de.md) for installation and settings.
