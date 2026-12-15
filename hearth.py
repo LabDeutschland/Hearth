@@ -11,7 +11,7 @@ import gi
 gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
 gi.require_version("GdkPixbuf", "2.0")
-from gi.repository import GLib
+from gi.repository import GLib, Gio
 if __name__ == "__main__":
     GLib.set_prgname("hearth")
     GLib.set_application_name("Hearth")
@@ -20,7 +20,10 @@ from gi.repository import Gtk, Gdk, GdkPixbuf
 from preferences import LANGUAGES, Preferences
 from strings_hearth import TEXT
 
-VERSION = "1.0.0"
+import autopause
+import updater
+
+VERSION = "1.0.1"
 ROOT = Path(__file__).resolve().parent
 ENV = Path.home() / ".local/share/hearth/youtube"
 DEMO = ROOT / "alpine.mp4"
@@ -109,6 +112,18 @@ def artwork(name, width, height):
     return GdkPixbuf.Pixbuf.new_from_file_at_scale(str(path), width, height, True)
 
 
+def open_installer(window, path):
+    uri = path.as_uri()
+    try:
+        store = Gio.DesktopAppInfo.new("com.system76.CosmicStore.desktop")
+        if store and store.launch_uris([uri], window.get_display().get_app_launch_context()):
+            return True
+    except (GLib.Error, TypeError):
+        # PyGObject may raise TypeError when the desktop file is absent.
+        pass
+    return Gtk.show_uri_on_window(window, uri, Gdk.CURRENT_TIME)
+
+
 class Hearth(Gtk.Window):
     def __init__(self):
         super().__init__(title="Hearth  •  " + VERSION)
@@ -127,6 +142,12 @@ class Hearth(Gtk.Window):
         self.busy = False
         self.save_error = False
         self.log = []
+        self.focus = autopause.Observer(ROOT / "focus-monitor", self.focus_changed)
+        self.other_active = False
+        self.mode_sent = autopause.PLAY
+        self.ready_seen = False
+        self.update_phase = None
+        self.closing = False
         self.translatable = []
         self.lang_buttons = {}
         self.status_key = "ready"
@@ -143,7 +164,9 @@ class Hearth(Gtk.Window):
         self.connect("delete-event", self.close_app)
 
     def make_controls(self):
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, margin=21)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin=21)
+        box.set_margin_top(17)
+        box.set_margin_bottom(17)
         box.set_name("body")
         self.add(box)
 
@@ -170,7 +193,7 @@ class Hearth(Gtk.Window):
         title = Gtk.Label(label="Hearth")
         title.set_name("title")
         header.add(title)
-        version = Gtk.Label(label="1.0", xalign=0)
+        version = Gtk.Label(label=VERSION, xalign=0)
         version.set_name("version")
         header.pack_start(version, True, True, 0)
         for code, (name, flag) in LANGUAGES.items():
@@ -187,7 +210,7 @@ class Hearth(Gtk.Window):
             self.lang_buttons[code] = b
 
         pic = GdkPixbuf.Pixbuf.new_from_file_at_scale(str(ROOT / "alpine.png"), 504, -1, True)
-        box.add(Gtk.Image.new_from_pixbuf(pic.new_subpixbuf(0, 31, 504, 197)))
+        box.add(Gtk.Image.new_from_pixbuf(pic.new_subpixbuf(0, 27, 504, 202)))
         r = row()
         label(r, "demo_name", True).set_name("caption")
         self.demo_button = button(r, "demo", self.demo)
@@ -221,6 +244,20 @@ class Hearth(Gtk.Window):
         r.pack_start(self.level, True, True, 0)
 
         r = row()
+        self.auto_row = r
+        label(r, "autopause", True).set_name("caption")
+        self.auto_buttons = {}
+        for key in ("video", "audio"):
+            label(r, key)
+            switch = Gtk.ToggleButton()
+            switch.set_size_request(74, -1)
+            switch.get_style_context().add_class("lang")
+            switch.set_active(getattr(self.prefs, "auto_" + key))
+            switch.connect("toggled", self.auto_changed, key)
+            self.auto_buttons[key] = switch
+            r.add(switch)
+
+        r = row()
         self.start = button(r, "play", self.play, True)
         self.start.set_name("start")
         self.pause = Gtk.Button()
@@ -239,6 +276,8 @@ class Hearth(Gtk.Window):
         self.translatable.append((self.soft.set_label, "software"))
         self.soft.set_halign(Gtk.Align.START)
         r.pack_start(self.soft, True, True, 0)
+        r = row()
+        self.update_button = button(r, "check_update", self.check_update, True)
         button(r, "diagnostics", self.details).set_name("diagnostics")
 
     def tr(self, key):
@@ -258,6 +297,8 @@ class Hearth(Gtk.Window):
         self.quality.get_accessible().set_name(self.tr("quality"))
         self.level.get_accessible().set_name(self.tr("volume"))
         self.update_clear()
+        self.render_auto()
+        self.render_update()
         self.refresh_pause()
         self.render_status()
 
@@ -303,15 +344,68 @@ class Hearth(Gtk.Window):
 
     def render_status(self):
         message = self.tr(self.status_key).format(**self.status_args)
+        if self.focus.failed:
+            message += "\n" + self.tr("no_focus")
         if self.save_error:
             message += "\n" + self.tr("unsaved")
         self.status.set_text(message)
+
+    def render_auto(self):
+        self.auto_row.set_tooltip_text(self.tr("autotip"))
+        for key, switch in self.auto_buttons.items():
+            state = self.tr("yes" if switch.get_active() else "no")
+            switch.set_label(state)
+            switch.get_accessible().set_name(self.tr("autopause") + " " + self.tr(key) + " " + state)
+
+    def auto_changed(self, switch, key):
+        setattr(self.prefs, "auto_" + key, switch.get_active())
+        self.render_auto()
+        self.persist()
+        self.refresh_focus()
+
+    def refresh_focus(self):
+        if self.proc is not None and (self.prefs.auto_video or self.prefs.auto_audio):
+            self.focus.start()
+        else:
+            self.focus.stop()
+            self.other_active = False
+        self.apply_mode()
+
+    def focus_changed(self, other, failed):
+        self.other_active = other
+        if failed:
+            self.log.append("Window focus unavailable (COSMIC / wlr foreign toplevel).")
+        self.apply_mode()
+
+    def apply_mode(self):
+        if self.proc is None:
+            return
+        mode = autopause.mode(self.paused, self.other_active, self.prefs.auto_video, self.prefs.auto_audio)
+        # If focus changes during a slow stream load, let the first frame appear.
+        if mode == autopause.HOLD and not self.ready_seen:
+            mode = autopause.PLAY
+        if mode != self.mode_sent:
+            self.send(mode)
+            self.mode_sent = mode
+        if self.paused:
+            self.show_status("paused")
+        elif not self.ready_seen:
+            self.show_status("loading")
+        else:
+            self.show_status({autopause.PLAY: "playing", autopause.PAUSE: "auto_both",
+                              autopause.HOLD: "auto_hold", autopause.MUTE: "auto_mute"}[mode])
 
     def refresh_pause(self):
         self.pause.set_label(self.tr("resume" if self.paused else "pause"))
 
     def controls(self, on):
         self.paused = False
+        self.ready_seen = False
+        self.mode_sent = autopause.PLAY
+        if not on:
+            self.focus.stop()
+            self.other_active = False
+        self.render_update()
         self.pause.set_sensitive(on)
         self.end.set_sensitive(on)
         self.refresh_pause()
@@ -365,7 +459,7 @@ class Hearth(Gtk.Window):
         self.proc = p
         self.pending_source = None if value == str(DEMO) else value
         self.controls(True)
-        self.show_status("loading")
+        self.refresh_focus()
         threading.Thread(target=self.monitor, args=(p,), daemon=True).start()
 
     def monitor(self, p):
@@ -386,8 +480,8 @@ class Hearth(Gtk.Window):
             self.pending_source = None
             self.persist()
             self.update_clear()
-        if not self.paused:
-            self.show_status("playing")
+        self.ready_seen = True
+        self.apply_mode()
 
     def finished(self, p, code):
         if self.proc is p:
@@ -411,9 +505,8 @@ class Hearth(Gtk.Window):
         if not self.proc:
             return
         self.paused = not self.paused
-        self.send(101 if self.paused else 102)
         self.refresh_pause()
-        self.show_status("paused" if self.paused else "playing")
+        self.apply_mode()
 
     def stop(self):
         p, self.proc = self.proc, None
@@ -435,12 +528,73 @@ class Hearth(Gtk.Window):
     def close_app(self, *args):
         if self.busy:
             return True
+        self.closing = True
         self.stop()
+        self.focus.stop()
         Gtk.main_quit()
         return False
 
+    def render_update(self):
+        self.update_button.set_label(self.tr(self.update_phase or "check_update"))
+        self.update_button.set_sensitive(not self.busy and not self.update_phase)
+
+    def update_prompt(self, heading, body, accept=None):
+        dialog = Gtk.MessageDialog(transient_for=self, modal=True, buttons=Gtk.ButtonsType.NONE,
+                                   text=heading)
+        dialog.format_secondary_text(body)
+        dialog.add_button(self.tr("cancel" if accept else "close"), Gtk.ResponseType.CANCEL)
+        if accept:
+            dialog.add_button(self.tr(accept), Gtk.ResponseType.OK)
+        ok = dialog.run() == Gtk.ResponseType.OK
+        dialog.destroy()
+        return ok
+
+    def check_update(self, release=None):
+        if self.busy or self.update_phase or self.closing:
+            return
+        self.update_phase = "checking" if release is None else "downloading"
+        self.render_update()
+
+        def worker():
+            try:
+                result = updater.check(VERSION) if release is None else updater.download(release)
+            except Exception as exc:
+                GLib.idle_add(self.update_result, release, None, type(exc).__name__)
+            else:
+                GLib.idle_add(self.update_result, release, result, None)
+        threading.Thread(target=worker, daemon=True).start()
+
+    def update_result(self, release, result, error):
+        if self.closing:
+            return
+        self.update_phase = None
+        self.render_update()
+        if error:
+            self.log.append("GitHub update: " + error)
+            heading = self.tr("download_error" if release else "check_error")
+            if self.update_prompt(heading, self.tr("retry_later"), "releases"):
+                try:
+                    Gtk.show_uri_on_window(self, updater.REPO, Gdk.CURRENT_TIME)
+                except GLib.Error:
+                    self.update_prompt("GitHub", updater.REPO)
+        elif release is None:
+            if result is None:
+                self.update_prompt(self.tr("up_to_date"), self.tr("latest").format(version=VERSION))
+            elif self.update_prompt(self.tr("available").format(version=result.version),
+                                    self.tr("offer"), "get_package"):
+                self.check_update(result)
+        elif self.update_prompt(self.tr("verified").format(version=release.version),
+                                self.tr("handoff"), "open_installer"):
+            try:
+                if not open_installer(self, result):
+                    raise OSError("No installer")
+            except (GLib.Error, OSError):
+                self.update_prompt(self.tr("cannot_open"), str(result))
+                return
+            self.close_app()
+
     def install(self, url=None):
-        if self.busy:
+        if self.busy or self.update_phase:
             return
         dialog = Gtk.MessageDialog(transient_for=self, modal=True, buttons=Gtk.ButtonsType.NONE,
                                    text=self.tr("confirm"))
@@ -480,7 +634,7 @@ class Hearth(Gtk.Window):
     def details(self):
         dialog = Gtk.Dialog(title="Hearth · " + self.tr("diagnostics"), transient_for=self, modal=True)
         dialog.add_buttons(self.tr("update"), 1, self.tr("close"), 0)
-        dialog.set_response_sensitive(1, not self.busy)
+        dialog.set_response_sensitive(1, not self.busy and not self.update_phase)
         view = Gtk.TextView(editable=False, wrap_mode=Gtk.WrapMode.WORD_CHAR)
         info = ["Hearth " + VERSION] + [k + " = " + os.getenv(k, "–") for k in
                                        ("XDG_CURRENT_DESKTOP", "XDG_SESSION_TYPE", "WAYLAND_DISPLAY")]

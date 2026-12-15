@@ -71,6 +71,7 @@ static EGLDisplay egl_display;
 static EGLContext egl_context;
 
 static mpv_handle *mpv;
+#include "hearth-mode.h"
 static mpv_render_context *mpv_glcontext;
 static int wakeup_fd;
 static char *video_path;
@@ -215,7 +216,7 @@ static void frame_handle_done(void *data, struct wl_callback *callback, uint32_t
     pthread_mutex_unlock(&halt_mutex);
 
     // Render next frame
-    if (output->redraw_needed) {
+    if (output->redraw_needed && !atomic_load(&hold_frame)) {
         if (VERBOSE == 2)
             cflp_info("%s is ready for MPV to render the next frame", output->name);
         render(output);
@@ -427,7 +428,7 @@ static void *handle_mpv_events(void *_) {
             }
         }
 
-        // Hearth: private control pipe, 0..100 volume, 101 pause, 102 resume.
+        // Hearth 1.0.1 (2026-12-15): private control pipe, 0..100 volume, 101 pause, 102 play, 103 hold video, 104 mute.
         struct pollfd control = {STDIN_FILENO, POLLIN, 0};
         if (poll(&control, 1, 0) > 0) {
             unsigned char code;
@@ -435,9 +436,8 @@ static void *handle_mpv_events(void *_) {
             if(code<=100) {
                 double volume=code;
                 mpv_set_property(mpv, "volume", MPV_FORMAT_DOUBLE, &volume);
-            } else {
-                int paused=code==101;
-                mpv_set_property(mpv, "pause", MPV_FORMAT_FLAG, &paused);
+            } else if (code <= 104) {
+                hearth_mode(code);
             }
         }
         mpv_event *event = mpv_wait_event(mpv, 0);
@@ -1509,6 +1509,20 @@ int main(int argc, char **argv) {
                 break;
 
             mpv_render_context_update(mpv_glcontext);
+
+            // Keep the last submitted buffers visible. Consume frame timing without
+            // drawing or swapping a new image while the audio clock advances.
+            if (atomic_load(&hold_frame)) {
+                int skip = 1, block = 0;
+                mpv_render_param params[] = {
+                    {MPV_RENDER_PARAM_SKIP_RENDERING, &skip},
+                    {MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME, &block},
+                    {MPV_RENDER_PARAM_INVALID, NULL}
+                };
+                mpv_render_context_render(mpv_glcontext, params);
+                mpv_render_context_report_swap(mpv_glcontext);
+                continue;
+            }
 
             // Draw frame for all outputs
             struct display_output *output, *tmp_output;

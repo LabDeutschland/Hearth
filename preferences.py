@@ -18,12 +18,16 @@ class Preferences:
         self.path = Path(path) if path else settings_file()
         self.language = "en"
         self.last_video = ""
+        self.auto_video = False
+        self.auto_audio = False
         try:
             values = json.loads(self.path.read_text(encoding="utf-8"))
         except (OSError, ValueError, RecursionError):
             return
         if not isinstance(values, dict):
             return
+        self.auto_video = values.get("auto_video") is True
+        self.auto_audio = values.get("auto_audio") is True
         lang = values.get("language")
         if isinstance(lang, str) and lang in LANGUAGES:
             self.language = lang
@@ -35,7 +39,8 @@ class Preferences:
     def save(self):
         # Do not expose local filenames in a world-readable file or write partial JSON.
         self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        data = {"language": self.language, "last_video": self.last_video}
+        data = {"language": self.language, "last_video": self.last_video,
+                "auto_video": self.auto_video, "auto_audio": self.auto_audio}
         tmp = None
         try:
             with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.path.parent,
