@@ -1,30 +1,48 @@
-# Hearth 1.0.1
+![Hearth — a warm cabin beneath a snowy mountain sky](docs/hearth.svg)
 
-[Deutsch](README.de.md) · [Releases](https://github.com/LabDeutschland/Hearth/releases) · [Report a problem](https://github.com/LabDeutschland/Hearth/issues)
+# Live wallpapers with sound for COSMIC
 
-Play a local video or a public YouTube video with ambient sound behind your COSMIC desktop. Hearth uses the Wayland background layer and lets mouse clicks pass through to the desktop.
+**[Download Hearth 1.0.1 (.deb, amd64)](https://github.com/LabDeutschland/Hearth/releases/download/v1.0.1/Hearth-1.0.1-amd64.deb)** · [Latest release](https://github.com/LabDeutschland/Hearth/releases/latest) · [Deutsch](README.de.md)
 
-![Alpine Evening, a still from the included snow and wind demo](alpine.png)
+Hearth plays **YouTube videos and local files** behind your icons and dock on the COSMIC desktop. You can still click the desktop, open folders and use the dock while the video plays.
 
-## First run
+It started with a ten-hour YouTube fireplace. I wanted snow falling on my Pop!_OS desktop and the sound of a crackling fire while I worked. With Hearth you can even freeze the picture when you open another app and keep the fire crackling.
 
-For Pop!_OS 24.04 with COSMIC and Wayland on amd64. The app starts in **English**. Select **Deutsch** or **English** using the flag buttons at the top. Your selection applies immediately, even while paused. The desktop's own file picker and raw logs may follow your system language.
+## Install on Pop!_OS
 
-This build upgrades the existing hearth-wallpaper package. Close Hearth before installing. The existing YouTube environment, preferred language and last video stay in place.
+Hearth is free and open source. It runs on **Linux with COSMIC and Wayland**. The installer and in-app updater use amd64 (x86-64) Debian packages.
 
-From the directory containing the package, run
+- **Pop!_OS 24.04 LTS** — the original version was tested with COSMIC and NVIDIA.
+- **Pop!_OS 26.04 LTS** — expected to work, still awaiting a compatibility test.
+- **COSMIC on another distribution** — see [Build and test](#build-and-test). Playback requires Wayland layer-shell support.
+
+Close Hearth if it's running. Save the [package](https://github.com/LabDeutschland/Hearth/releases/download/v1.0.1/Hearth-1.0.1-amd64.deb) and [SHA256SUMS](https://github.com/LabDeutschland/Hearth/releases/download/v1.0.1/SHA256SUMS) in the same folder. Open a terminal there and run
 
 ```sh
-sudo apt install ./Hearth-1.0.1-amd64.deb
+sha256sum --check SHA256SUMS && sudo apt install ./Hearth-1.0.1-amd64.deb
 ```
 
-Open **Hearth** and select **Play demo** to play the included 12-second loop. Minimize the window to keep it playing. **Stop** or closing the window restores your usual wallpaper.
+Upgrading from 1.0.0? Use the same command. Your language, last video and YouTube setup carry over.
 
-Select **File…** for a local video, or paste a public YouTube link and choose **Start wallpaper**. Volume changes apply immediately. Restart playback to apply loop, resolution or rendering changes. All screens show the same cropped video.
+## Try a wallpaper
+
+<img align="right" width="36%" src="docs/hearth-en.png" alt="Hearth 1.0.1 in English with the Alpine evening demo, volume slider and separate video and audio controls">
+
+1. Open **Hearth** and click **Play demo**. The included [Alpine evening clip](alpine.mp4) is a 12-second loop with falling snow and wind. It works offline.
+2. Choose **File…** for a local video or paste a public YouTube link. Click **Start wallpaper**.
+3. **Minimize** Hearth to keep playing. Click **Stop** or close the window to bring back your usual wallpaper.
+
+Adjust the volume independently of other apps. Volume and auto-pause changes take effect immediately. Restart playback after changing the loop, quality or software mode.
+
+Local files can be MP4, MKV, WebM, MOV or M4V. YouTube quality goes up to **4K (2160p)** when available. Hearth uses hardware decoding when supported and crops the same video to fill each display.
+
+English is the default. Use the flags to switch between **English** and **Deutsch** at any time.
+
+<br clear="both">
 
 ## Auto-pause
 
-**Video** and **Audio** both start at **No**. Each button switches between Yes and No and takes effect immediately. The settings apply to all displays together. A focused window from another app triggers the selected behavior, even when it covers only part of the screen.
+What should happen when you switch to another app? Choose **Video** and **Audio** separately. Both start at **No**. Even a small window counts if it has focus. Hearth's own window doesn't trigger auto-pause.
 
 | Video | Audio | When another app has focus |
 | --- | --- | --- |
@@ -33,35 +51,56 @@ Select **File…** for a local video, or paste a public YouTube link and choose 
 | No | Yes | The video keeps playing silently. |
 | Yes | Yes | Picture, sound and playback time pause together. |
 
-Returning to Hearth or the desktop restores normal playback. A manual pause stays in effect until you click **Resume**. With only one option selected, picture and audio rejoin at the current position. Freezing the picture can still require video decoding. For a full pause, select both options.
+Return to Hearth or the desktop to restore playback. A manual pause stays in effect until you click **Resume**. Freezing only the picture can still use the video decoder. Turn on both switches for a full pause across all displays.
 
-While playback and at least one switch are active, a helper observes COSMIC toplevel events (or the wlr equivalent). It reads app IDs and focus states locally. It discards window titles and sends only a yes/no result to Hearth. If neither protocol is available, Hearth displays a warning and leaves manual playback available.
+## Privacy and updates
 
-## Updates
+Hearth has no telemetry. The demo and local files work offline. Hearth leaves your COSMIC wallpaper settings alone.
 
-Click **Check for updates** to contact the [Hearth releases](https://github.com/LabDeutschland/Hearth/releases) on GitHub. Hearth checks on request only. If a newer stable version is available, you can download the amd64 package. Hearth checks the release URL, byte count and GitHub SHA-256 digest, then checks the Debian package name, architecture and version. The checksum comes from GitHub and is not an independent publisher signature.
+<details>
+<summary>What does Hearth remember?</summary>
 
-After confirmation, Hearth opens the package in COSMIC Store or the system's default .deb handler and closes. Approve the installation there and reopen Hearth. The verified package is saved in `$XDG_CACHE_HOME/hearth/updates/` (usually `~/.cache/hearth/updates/`). If your default handler is an archive viewer, open the package with your package installer.
+Hearth saves the language, both auto-pause switches and the last successfully started video in `$XDG_CONFIG_HOME/hearth/settings.json` (usually `~/.config/hearth/settings.json`). It stores the local path or a YouTube link stripped of extra parameters. The demo and failed starts leave the saved source intact.
 
-## Remembering the last video
+The next launch restores the entry. Playback starts from the beginning when you click **Start wallpaper**. Use the clear icon in the entry to forget the source. Your file and current playback are unaffected.
 
-Hearth stores your chosen language, both auto-pause settings and the last video that started successfully in `$XDG_CONFIG_HOME/hearth/settings.json` (normally `~/.config/hearth/settings.json`). Local videos are remembered by path. For YouTube, only the canonical video link is saved. The built-in demo and failed starts leave the saved source intact.
+</details>
 
-The next launch restores the entry without starting playback, opening a stream or resuming a timestamp. Click **Start wallpaper** when ready. The clear icon at the end of the entry removes the stored video without deleting the local file or stopping playback.
+<details>
+<summary>What happens when I use YouTube?</summary>
 
-## YouTube and privacy
+On first use, Hearth asks permission to install yt-dlp, Deno and their dependencies from PyPI into `~/.local/share/hearth/youtube`. These packages can change independently of Hearth. Streaming contacts online services. Hearth doesn't import browser cookies. YouTube may restrict access to some videos.
 
-Local playback works offline. On first use of YouTube, Hearth asks permission to install yt-dlp, Deno and their dependencies from PyPI into `~/.local/share/hearth/youtube`. These packages are downloaded at setup time and may change independently of Hearth. Playback contacts online services. Hearth does not import browser cookies. Use **Diagnostics** to update the helpers. YouTube may restrict playback.
+</details>
+
+<details>
+<summary>How does Hearth detect the active window?</summary>
+
+During playback with auto-pause enabled, a local helper checks application IDs and focus states using the COSMIC or wlr toplevel protocol. It discards window titles and sends only a yes/no result to Hearth. If neither protocol is available, Hearth shows a warning. Manual controls still work.
+
+</details>
+
+<details>
+<summary>How do I update Hearth?</summary>
+
+From 1.0.1 onward, **Check for updates** contacts [GitHub Releases](https://github.com/LabDeutschland/Hearth/releases) on request. For a newer stable version, you can download the amd64 package. Hearth checks the release URL, byte count and SHA-256 digest, then the Debian package name, architecture and version. The checksum comes from GitHub. Hearth doesn't check a separate publisher signature.
+
+After confirmation, Hearth opens the package in COSMIC Store or the system's default .deb handler and closes. Approve the installation there and reopen Hearth. If an archive viewer opens, use your package installer to open the file in `$XDG_CACHE_HOME/hearth/updates/` (usually `~/.cache/hearth/updates/`).
+
+</details>
 
 ## Troubleshooting
 
-- Black video with working audio? Stop playback, enable **Software mode** and start again. CPU use may increase.
-- To check auto-pause, start the demo, enable both switches and focus a text editor. Return to Hearth to resume playback.
-- When reporting issues, include your desktop version, GPU and whether the demo works. Remove private URLs and paths from diagnostic output.
+- **Black screen with sound?** Stop playback, enable **Software mode** and start again. CPU use may increase.
+- **YouTube stopped working?** Update the YouTube helpers in **Diagnostics** and try the offline demo to check local playback.
+- **Testing auto-pause?** Start the demo, enable both switches and focus a text editor. Return to Hearth to resume.
+- **Uninstalling?** Run `sudo apt remove hearth-wallpaper`. Settings and the optional YouTube environment stay in your home directory.
 
-Remove Hearth with `sudo apt remove hearth-wallpaper`. The optional YouTube environment and settings stay in your home directory until you remove them.
+[Report a problem](https://github.com/LabDeutschland/Hearth/issues) with your distribution, COSMIC version, GPU and whether the demo works. Please remove private paths and URLs from logs before sharing them.
 
 ## Build and test
+
+Hearth pairs a Python/GTK 3 controller with a modified mpvpaper player. The player uses libmpv and Wayland's background layer so mouse clicks reach the desktop.
 
 On amd64, from the project root, run the following commands. The package is written one directory above the source tree.
 
