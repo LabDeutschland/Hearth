@@ -64,7 +64,7 @@ Unter **Nach Updates suchen** wählst du den Bereich aus. Es gibt keine automati
 | --- | --- |
 | Hearth | Die App prüft die stabile GitHub-Version. Die Installation bestätigst du im System. |
 | yt-dlp + Deno | Hearth prüft und aktualisiert beide optionalen Programme gemeinsam. Im Terminal geht das mit `hearth --update-tools`. |
-| Systempakete | Hier kannst du den APT-Befehl für alle verfügbaren Systemupdates kopieren. Dazu gehören libmpv, Python, Bubblewrap, GnuPG und libseccomp. Prüfe die Paketliste im Terminal. Hearth nimmt kein Passwort entgegen. |
+| Systempakete | Hearth zeigt ausstehende Updates für wichtige Komponenten laut lokaler Paketliste. Du kannst den APT-Befehl für alle verfügbaren Systemupdates kopieren. Dazu gehören libmpv, Python, Bubblewrap, GnuPG und libseccomp. Prüfe die Paketliste im Terminal. Hearth nimmt kein Passwort entgegen. |
 
 <details>
 <summary>Was merkt sich Hearth?</summary>

@@ -151,6 +151,10 @@ TEXT["en"].update({
     "update_info": "Choose what to update. Only Hearth and the YouTube tools contact GitHub. System libraries are managed by your distribution.",
     "system": "System packages",
     "apt": "Run this command in a terminal to update all available APT packages, including libmpv, Python, Bubblewrap, GnuPG and libseccomp. Review the list before confirming. Hearth never asks for your password.",
+    "apt_check": "Checking local APT index…",
+    "apt_unknown": "Could not read the local APT index.",
+    "apt_found": "The local APT index lists updates for these components.",
+    "apt_none": "No updates found for the checked components in the local APT index. This index may be out of date.",
     "copy": "Copy command",
 })
 TEXT["de"].update({
@@ -165,5 +169,9 @@ TEXT["de"].update({
     "update_info": "Was möchtest du aktualisieren? Hearth und die YouTube-Tools beziehen Updates von GitHub. Die Systembibliotheken verwaltet deine Distribution.",
     "system": "Systempakete",
     "apt": "Dieser Terminalbefehl aktualisiert alle verfügbaren APT-Pakete, darunter libmpv, Python, Bubblewrap, GnuPG und libseccomp. Prüfe die Liste vor dem Bestätigen. Hearth fragt nie nach deinem Passwort.",
+    "apt_check": "Lokale Paketliste wird geprüft …",
+    "apt_unknown": "Die lokale Paketliste konnte nicht gelesen werden.",
+    "apt_found": "Für diese Komponenten stehen laut lokaler Paketliste Updates bereit.",
+    "apt_none": "Die lokale Paketliste enthält keine Updates für die geprüften Komponenten. Die Liste kann veraltet sein.",
     "copy": "Befehl kopieren",
 })

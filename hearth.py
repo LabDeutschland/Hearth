@@ -587,9 +587,33 @@ class Hearth(Gtk.Window):
         elif result == 2:
             self.install()
         elif result == 3:
+            self.check_system()
+
+    def check_system(self):
+        self.update_phase = "apt_check"
+        self.render_update()
+
+        def run():
+            try:
+                packages = updater.system_updates()
+            except (OSError, subprocess.SubprocessError):
+                packages = None
+            GLib.idle_add(finished, packages)
+
+        def finished(packages):
+            self.update_phase = None
+            if self.closing:
+                return
+            self.render_update()
             cmd = "sudo apt update && sudo apt upgrade"
-            if self.update_prompt(self.tr("system"), self.tr("apt") + "\n\n" + cmd, "copy"):
+            summary = self.tr("apt_unknown" if packages is None else "apt_none")
+            if packages:
+                summary = self.tr("apt_found") + "\n" + ", ".join(packages)
+            if self.update_prompt(self.tr("system"), summary + "\n\n" + self.tr("apt") +
+                                  "\n\n" + cmd, "copy"):
                 Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text(cmd, -1)
+
+        threading.Thread(target=run, daemon=True).start()
 
     def check_update(self, release=None):
         if self.busy or self.update_phase or self.closing:

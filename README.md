@@ -66,7 +66,7 @@ The GTK controller saves your preferences. Bubblewrap and seccomp separate playb
 | --- | --- |
 | Hearth | The app checks the stable GitHub release. Your system installer asks for confirmation. |
 | yt-dlp + Deno | Hearth verifies and updates the optional pair together. The terminal equivalent is `hearth --update-tools`. |
-| System packages | Copy the APT command to update all available system packages, including libmpv, Python, Bubblewrap, GnuPG and libseccomp. Review the list in your terminal. Hearth never collects a password. |
+| System packages | See pending updates for core components in the local APT index. Copy the APT command to update all available system packages, including libmpv, Python, Bubblewrap, GnuPG and libseccomp. Review the list in your terminal. Hearth never collects a password. |
 
 <details>
 <summary>What does Hearth remember?</summary>

@@ -7,7 +7,6 @@ import socket
 import stat
 import subprocess
 import sys
-import tempfile
 from contextlib import ExitStack
 
 ROOT = Path(__file__).resolve().parent
@@ -137,9 +136,11 @@ def launch(profile, command, *, files=None, data=None, work=None, software=False
            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL):
     if profile not in PROFILES:
         raise IsolationError()
-    # Host routing, including a system VPN, stays intact. The seccomp filter
-    # denies IP sockets to local playback, focus and verification processes.
-    args = [BWRAP, "--unshare-all", "--share-net", "--die-with-parent", "--new-session",
+    # Local desktop clients have their own network and abstract socket
+    # namespace. Online roles use system routing. Other workers cannot
+    # create any sockets.
+    network = [] if profile in {"local", "focus", "media-test"} else ["--share-net"]
+    args = [BWRAP, "--unshare-all", *network, "--die-with-parent", "--new-session",
             "--cap-drop", "ALL", "--hostname", "hearth", "--proc", "/proc", "--dev", "/dev",
             "--tmpfs", "/tmp", "--dir", "/tmp/home", "--dir", "/home", "--dir", "/run",
             "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
@@ -179,13 +180,21 @@ def launch(profile, command, *, files=None, data=None, work=None, software=False
         args.extend(("--bind", str(work), "/work"))
     else:
         args.extend(("--tmpfs", "/work"))
-    for name, file in (files or {}).items():
-        if not name or Path(name).name != name or name.startswith("."):
-            raise IsolationError()
-        args.extend(("--ro-bind", str(file), "/input/"+name))
     with ExitStack() as stack:
         policy = filter_fd(stack, profile)
         fds = [policy]
+        for name, file in (files or {}).items():
+            if not name or Path(name).name != name or name.startswith("."):
+                raise IsolationError()
+            # Hold the selected regular file across the spawn. Do not pass a
+            # local media path to bwrap or accept a directory, FIFO or device.
+            source_fd = os.open(file, os.O_PATH | os.O_NOFOLLOW)
+            stack.callback(os.close, source_fd)
+            if not stat.S_ISREG(os.fstat(source_fd).st_mode):
+                raise IsolationError()
+            fds.append(source_fd)
+            args.extend(("--ro-bind", f"/proc/self/fd/{source_fd}", "/input/"+name))
+
         def bind_data(dest, data):
             fd = os.memfd_create("hearth-input")
             stack.callback(os.close, fd)

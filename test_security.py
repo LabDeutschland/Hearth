@@ -2,7 +2,6 @@
 import copy
 import hashlib
 from io import BytesIO
-import json
 import os
 from pathlib import Path
 import stat
@@ -79,6 +78,20 @@ class SandboxTests(unittest.TestCase):
             with patch.dict(os.environ, GITHUB_TOKEN="redacted"):
                 self.assertEqual(sandbox.run("test", [sandbox.PYTHON, "-I", "-B", "-c", script]), b"ok\n")
         self.assertEqual(sandbox.worker("test", {"selftest": True}), {"ok": True})
+
+    def test_read_only_media_descriptor(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = Path(d)/"private-name.mp4"
+            src.write_bytes(b"demo")
+            cmd = [sandbox.PYTHON, "-I", "-B", "-c",
+                   "import os; assert os.statvfs('/input/video').f_flag & os.ST_RDONLY; "
+                   "print(open('/input/video').read())"]
+            self.assertEqual(sandbox.run("test", cmd, files={"video": src}), b"demo\n")
+            link = Path(d)/"link"
+            link.symlink_to(src)
+            for invalid in (link, Path(d), Path("/dev/null")):
+                with self.assertRaises(sandbox.IsolationError):
+                    sandbox.launch("test", cmd, files={"video": invalid})
 
     def test_bound_and_mount_rules(self):
         for extra in ({"work": Path("/tmp")}, {"files": {"../video": hearth.DEMO}}):
@@ -181,6 +194,12 @@ class ReleaseTests(unittest.TestCase):
                 deno.symlink_to(hearth.DEMO)
                 with self.assertRaises(ValueError):
                     c.paths()
+
+    def test_system_check_is_read_only(self):
+        with patch("subprocess.run") as run:
+            run.return_value.stdout = b"unrelated/archive 1\nlibmpv2/jammy 2\nbubblewrap:amd64/noble 3\n"
+            self.assertEqual(updater.system_updates(), ["bubblewrap", "libmpv2"])
+            self.assertEqual(run.call_args.args[0], ["/usr/bin/apt", "list", "--upgradable"])
 
     def test_changed_package_before_handoff(self):
         with tempfile.TemporaryDirectory() as d:

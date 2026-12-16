@@ -31,17 +31,15 @@ jobs:
           fi
       - run: /usr/bin/python3 smoke.py
       - run: /usr/bin/python3 verify_tools.py
-        if: always() && github.ref == 'refs/heads/hearth-1.0.2'
+        if: github.event_name == 'push' && github.repository == 'LabDeutschland/Hearth'
       - run: xvfb-run -a /usr/bin/python3 -m unittest -v
-        if: always()
       - run: bash ci-wayland.sh
-        if: always()
       - name: Check packaged CLI and dependencies
-        if: always()
         run: |
           sudo apt-get install -y --no-install-recommends "$PWD/../Hearth-1.0.2-amd64.deb"
           hearth --version
           hearth --self-test
+          /usr/bin/python3 -c 'from pathlib import Path; import updater; updater.verify_control(Path("../Hearth-1.0.2-amd64.deb").resolve(), "1.0.2")'
       - name: Stage the tested Debian package
         run: |
           mkdir -p dist

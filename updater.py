@@ -99,3 +99,24 @@ def download(release):
         dest.chmod(0o600)
         os.replace(dest, path)
     return path
+
+
+# Only display known package names. Never execute commands received from APT,
+# a release, a preference or a subprocess. The user approves APT in a terminal.
+SYSTEM_PACKAGES = frozenset("""
+    ca-certificates bubblewrap libseccomp2 gpgv gpg python3 python3-gi gir1.2-gtk-3.0
+    libmpv2 libegl1 libwayland-client0 libwayland-egl1 libc6 libegl-mesa0 libgl1-mesa-dri
+    libgtk-3-0t64 libavcodec60 libavformat60 libavutil58 libswscale7 libswresample4
+    libpulse0 libpipewire-0.3-0t64 libssl3t64 tar dpkg
+""".split())
+
+
+def system_updates():
+    """Query the local APT index without network access or administrative rights."""
+    import subprocess
+    out = subprocess.run(["/usr/bin/apt", "list", "--upgradable"], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True,
+                         timeout=15, cwd="/", env={"LC_ALL": "C", "PATH": "/usr/bin:/bin"})
+    names = {line.partition("/")[0].partition(":")[0] for line in
+             out.stdout.decode("utf-8", "replace").splitlines() if "/" in line}
+    return sorted(names & SYSTEM_PACKAGES)
