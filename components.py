@@ -80,7 +80,7 @@ def update():
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         current = state()
-        items = sandbox.worker("fetch", {"action": "catalog"}, limit=65)
+        items = sandbox.worker("fetch", {"action": "catalog", "first_install": current is None}, limit=65)
         desired = {k: releases.validate(k, items[k])["version"] for k in TOOLS}
         if current:
             old = current["versions"]

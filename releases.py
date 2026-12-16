@@ -1,6 +1,7 @@
 """Fixed release origins and offline validation for the optional YouTube tools."""
 import base64
 import hashlib
+import urllib.error
 import json
 from pathlib import Path
 import re
@@ -137,11 +138,12 @@ def extract_deno(archive, target):
         require(entry.filename == "deno" and not entry.is_dir() and not entry.flag_bits & 1)
         require(stat.S_IFMT(entry.external_attr >> 16) in (0, stat.S_IFREG))
         require(0 < entry.file_size <= 256 << 20)
-        with z.open(entry) as src, target.open("xb") as out:
+        with z.open(entry) as src:
             header = src.read(20)
             require(header.startswith(b"\x7fELF\x02\x01") and header[18:20] == b"\x3e\x00")
-            out.write(header)
-            shutil.copyfileobj(src, out, length=131072)
+            with target.open("xb") as out:
+                out.write(header)
+                shutil.copyfileobj(src, out, length=131072)
         require(target.stat().st_size == entry.file_size)
     target.chmod(0o500)
 
@@ -183,7 +185,14 @@ def perform(profile, data):
         return verify(data["items"])
     require(profile == "fetch")
     if data["action"] == "catalog":
-        return {name: catalog(name, metadata(repo)) for name, repo in REPOS.items()}
+        try:
+            return {name: catalog(name, metadata(repo)) for name, repo in REPOS.items()}
+        except urllib.error.HTTPError as error:
+            if not data.get("first_install") or error.code not in (403, 429):
+                raise
+            # A shared IP can exhaust GitHub's anonymous API quota. Only on
+            # first install, use the exact asset set reviewed for this DEB.
+            return json.loads(Path("/app/bootstrap.json").read_bytes())
     if data["action"] == "tools":
         for name in REPOS:
             item = validate(name, data["items"][name])

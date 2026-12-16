@@ -32,7 +32,11 @@ finally:
 
 p = playback.start(str(sandbox.ROOT/"alpine.mp4"), 30, True, "1080", True)
 try:
-    wait_for(p.stdout, (b"HEARTH_READY",))
+    try:
+        wait_for(p.stdout, (b"HEARTH_READY",))
+    except RuntimeError:
+        print("Player status", p.poll(), flush=True)
+        raise
     sinks = subprocess.check_output(["pactl", "list", "short", "sink-inputs"])
     if not sinks.strip():
         raise RuntimeError("No audio stream on the test sink")

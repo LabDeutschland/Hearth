@@ -166,7 +166,7 @@ def launch(profile, command, *, files=None, data=None, work=None, software=False
     else:
         for p in (PYTHON, "/usr/lib/python3", "/usr/lib/python%d.%d" % sys.version_info[:2]):
             args.extend(("--ro-bind", p, p))
-        for name in ("worker.py", "streams.py", "releases.py", "updater.py"):
+        for name in ("worker.py", "streams.py", "releases.py", "updater.py", "bootstrap.json"):
             args.extend(("--ro-bind", str(ROOT/name), "/app/"+name))
     if profile == "verify":
         gpg = "/usr/bin/gpgv" if Path("/usr/bin/gpgv").exists() else "/usr/bin/gpg"

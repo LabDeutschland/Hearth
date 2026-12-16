@@ -31,7 +31,6 @@ struct wl_state {
     struct wl_compositor *compositor;
     struct zwlr_layer_shell_v1 *layer_shell;
     struct wl_list outputs; // struct display_output::link
-    char *monitor; // User selected output
     int surface_layer;
 };
 
@@ -531,41 +530,9 @@ static void output_done(void *data, struct wl_output *wl_output) {
 
     struct display_output *output = data;
 
-    // Find what monitors are listed seprated by spaces
-    char *monitor_copy = strdup(output->state->monitor);
-    bool name_ok = false;
-
-    for (char *tok = strtok(monitor_copy, " \t"); tok; tok = strtok(NULL, " \t")) {
-        if (strcmp(tok, output->name) == 0) {
-            name_ok = true;
-            break;
-        }
-    }
-    free(monitor_copy);
-
-    if (output->identifier) // Some compositors don't have an identifier for some reason
-        name_ok = name_ok || (output->identifier[0] && strstr(output->state->monitor, output->identifier) != NULL);
-
-    // Check for all other outputs types
-    name_ok = name_ok ||
-        strcmp(output->state->monitor, "*") == 0 ||
-        strcasecmp(output->state->monitor, "all") == 0;
-
-
-    if (name_ok && !output->layer_surface) {
-        if (VERBOSE)
-            cflp_info("Output %s (%s) selected", output->name, output->identifier);
+    // Hearth always uses all outputs, including unnamed headless displays.
+    if (!output->layer_surface)
         create_layer_surface(output);
-    }
-    if (!name_ok || (strcmp(output->state->monitor, "") == 0)) {
-        if (SHOW_OUTPUTS) {
-            if (output->name && output->identifier)
-                cflp_info("Output: %s  Identifier: %s", output->name, output->identifier);
-            else if (output->name)
-                cflp_info("Output: %s", output->name);
-        }
-        destroy_display_output(output);
-    }
 }
 
 static void output_scale(void *data, struct wl_output *wl_output, int32_t scale) {
@@ -656,6 +623,7 @@ static const struct wl_registry_listener registry_listener = {
 
 
 int main(int argc, char **argv) {
+    setbuf(stdout, NULL);
     if (argc != 5 && argc != 6) return 2;
     online = !strcmp(argv[1], "stream");
     volume = argv[2];
@@ -669,7 +637,6 @@ int main(int argc, char **argv) {
     if (argc == 6) return !strcmp(argv[5], "--self-test") ? self_test() : 2;
     struct wl_state state = {0};
     wl_list_init(&state.outputs);
-    state.monitor = "ALL";
     state.surface_layer = ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND;
 
     // Create eventfd for checking render_update_callback()

@@ -64,7 +64,7 @@ def play(value, volume, loop, quality, software):
     cmd = ["/app/player", role, str(volume), "loop" if loop else "once", "cpu" if software else "gpu"]
     p = sandbox.launch(role, cmd, software=software, stdin=None, stdout=None, stderr=None, **opts)
     result = p.wait()
-    return result if 0 <= result <= 125 else 70
+    return result if 0 <= result <= 255 else 70
 
 
 if __name__ == "__main__":

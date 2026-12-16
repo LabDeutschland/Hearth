@@ -37,6 +37,7 @@ jobs:
       - run: bash ci-wayland.sh
         if: always()
       - name: Check packaged CLI and dependencies
+        if: always()
         run: |
           sudo apt-get install -y --no-install-recommends "$PWD/../Hearth-1.0.2-amd64.deb"
           hearth --version

@@ -22,7 +22,7 @@ EOF
 install -Dm755 build/player "$d/usr/lib/hearth/player"
 install -Dm755 build/focus-monitor "$d/usr/lib/hearth/focus-monitor"
 install -Dm755 hearth.py "$d/usr/lib/hearth/hearth.py"
-install -m644 alpine.mp4 alpine.png preferences.py strings_hearth.py updater.py autopause.py sandbox.py streams.py releases.py worker.py components.py playback.py yt-dlp.asc "$d/usr/lib/hearth/"
+install -m644 alpine.mp4 alpine.png preferences.py strings_hearth.py updater.py autopause.py sandbox.py streams.py releases.py worker.py components.py playback.py yt-dlp.asc bootstrap.json "$d/usr/lib/hearth/"
 install -Dm644 build/icons/256x256/apps/hearth.png "$d/usr/lib/hearth/hearth.png"
 install -d "$d/usr/lib/hearth/flags"
 install -m644 build/flags/{gb,de}.png "$d/usr/lib/hearth/flags/"
