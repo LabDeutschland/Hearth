@@ -1,17 +1,15 @@
-"""User-initiated GitHub release checks. No shell, sudo or background polling."""
-from dataclasses import dataclass
-import hashlib
-import json
+"""User-initiated package checks. No shell, sudo or background polling."""
+from dataclasses import dataclass, asdict
 import os
 from pathlib import Path
 import re
-import subprocess
+import stat
 import tempfile
-import urllib.request
-from urllib.parse import urlsplit
 
-API = "https://api.github.com/repos/LabDeutschland/Hearth/releases/latest"
-REPO = "https://github.com/LabDeutschland/Hearth/releases"
+from releases import (GitHubRedirect, WORK, digest, metadata, numbers, receive, require)
+
+PROJECT = "LabDeutschland/Hearth"
+REPO = "https://github.com/" + PROJECT + "/releases"
 MAX_DEB = 64 * 1024 * 1024
 
 
@@ -24,91 +22,79 @@ class Release:
     digest: str
 
 
-def numbers(version):
-    if not isinstance(version, str) or not re.fullmatch(r"[0-9]{1,6}(?:\.[0-9]{1,6}){2}", version):
-        raise ValueError("Invalid version")
-    return tuple(map(int, version.split(".")))
+def asset(data, name, maximum):
+    item, = (a for a in data["assets"] if a["name"] == name)
+    expected = f"{REPO}/download/{data['tag_name']}/{name}"
+    require(item["browser_download_url"] == expected and item["state"] == "uploaded")
+    require(type(item["size"]) is int and 1 <= item["size"] <= maximum)
+    require(re.fullmatch(r"sha256:[a-f0-9]{64}", item.get("digest") or ""))
+    return expected, item["size"], item["digest"][7:]
 
 
 def parse_release(data, installed):
     tag = data["tag_name"]
-    if data["draft"] or data["prerelease"] or not tag.startswith("v"):
-        raise ValueError("Not a stable release")
+    require(data["draft"] is False and data["prerelease"] is False and tag.startswith("v"))
     version = tag[1:]
     if numbers(version) <= numbers(installed):
         return None
     filename = f"Hearth-{version}-amd64.deb"
-    url = f"{REPO}/download/{tag}/{filename}"
-    matches = [a for a in data["assets"] if a["name"] == filename]
-    if len(matches) != 1:
-        raise ValueError("No matching amd64 package")
-    item = matches[0]
-    if item["browser_download_url"] != url or item["state"] != "uploaded":
-        raise ValueError("Unexpected package URL or state")
-    if type(item["size"]) is not int or not 1 <= item["size"] <= MAX_DEB:
-        raise ValueError("Invalid package size")
-    digest = item.get("digest") or ""
-    if not re.fullmatch(r"sha256:[a-f0-9]{64}", digest):
-        raise ValueError("Missing or invalid GitHub SHA-256")
-    return Release(version, filename, url, item["size"], digest[7:])
+    return Release(version, filename, *asset(data, filename, MAX_DEB))
 
 
-class GitHubRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        parts = urlsplit(newurl)
-        if parts.scheme != "https" or parts.netloc not in {
-                "api.github.com", "github.com", "release-assets.githubusercontent.com",
-                "objects.githubusercontent.com", "github-releases.githubusercontent.com"}:
-            raise ValueError("Unexpected redirect")
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
-
-
-def request(url):
-    req = urllib.request.Request(url, headers={"User-Agent": "Hearth-Wallpaper-Updater",
-                                              "Cache-Control": "no-cache"})
-    return urllib.request.build_opener(GitHubRedirect).open(req, timeout=18)
+def fetch_package(data):
+    # Runs in the network worker, without access to the user's files.
+    info = metadata(PROJECT)
+    if data["action"] == "hearth":
+        # Only send bounded, relevant fields back for independent validation.
+        return {k: info[k] for k in ("tag_name", "draft", "prerelease")} | {
+            "assets": [{k: a.get(k) for k in ("name", "state", "size", "browser_download_url", "digest")}
+                       for a in info["assets"] if a["name"].endswith(".deb")]}
+    require(data["action"] == "package")
+    release = parse_release(info, "0.0.0")
+    require(release and asdict(release) == data["release"])
+    url, size, sha = asset(info, "SHA256SUMS", 4096)
+    checks = WORK/"SHA256SUMS"
+    receive(url, checks, size, sha)
+    require(checks.read_text("ascii").split() == [release.digest, release.filename])
+    receive(release.url, WORK/"download.deb", release.size, release.digest)
+    return {"ok": True}
 
 
 def check(installed):
-    with request(API) as response:
-        payload = response.read(1024 * 1024 + 1)
-    if len(payload) > 1024 * 1024:
-        raise ValueError("Release metadata too large")
-    return parse_release(json.loads(payload), installed)
+    import sandbox
+    return parse_release(sandbox.worker("fetch", {"action": "hearth"}), installed)
 
 
 def verify_control(path, version):
-    output = subprocess.run(["/usr/bin/dpkg-deb", "-f", str(path), "Package", "Architecture", "Version"],
-                            capture_output=True, check=True, timeout=10, text=True).stdout
-    fields = dict(line.split(": ", 1) for line in output.splitlines())
-    if (fields.get("Package") != "hearth-wallpaper" or fields.get("Architecture") != "amd64" or
-            not re.fullmatch(re.escape(version) + r"(?:-[0-9]+)?", fields.get("Version", ""))):
-        raise ValueError("Unexpected Debian package, version or architecture")
+    import sandbox
+    fields = sandbox.worker("package", {}, files={"update.deb": path}, limit=15)
+    require(fields.get("Package") == "hearth-wallpaper" and fields.get("Architecture") == "amd64"
+            and re.fullmatch(re.escape(version) + r"(?:-[0-9]+)?", fields.get("Version", "")))
+
+
+def verify_bytes(path, release):
+    s = path.lstat()
+    require(stat.S_ISREG(s.st_mode) and s.st_nlink == 1 and s.st_uid == os.getuid()
+            and s.st_size == release.size and digest(path) == release.digest)
 
 
 def download(release):
-    # A private directory per download prevents concurrent checks sharing a partial file.
+    import sandbox
+    numbers(release.version)
+    require(release.filename == f"Hearth-{release.version}-amd64.deb")
+    require(release.url == f"{REPO}/download/v{release.version}/{release.filename}")
     cache = os.getenv("XDG_CACHE_HOME", "")
-    base = Path(cache) if os.path.isabs(cache) else Path.home() / ".cache"
-    folder = base / "hearth" / "updates"
+    base = Path(cache) if os.path.isabs(cache) else Path.home()/".cache"
+    folder = base/"hearth"/"updates"
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-    path = folder / release.filename
-    sha = hashlib.sha256()
-    count = 0
+    s = folder.lstat()
+    require(stat.S_ISDIR(s.st_mode) and s.st_uid == os.getuid() and not (s.st_mode & 0o077))
+    path = folder/release.filename
     with tempfile.TemporaryDirectory(dir=folder) as temp:
-        dest = Path(temp) / "download.deb"
-        with request(release.url) as response, dest.open("xb") as file:
-            while True:
-                block = response.read(131072)
-                if not block:
-                    break
-                count += len(block)
-                if count > release.size:
-                    raise ValueError("Download larger than expected")
-                sha.update(block)
-                file.write(block)
-        if count != release.size or sha.hexdigest() != release.digest:
-            raise ValueError("SHA-256 or size mismatch")
+        dest = Path(temp)/"download.deb"
+        sandbox.worker("fetch", {"action": "package", "release": asdict(release)},
+                       work=Path(temp), limit=150)
+        verify_bytes(dest, release)
         verify_control(dest, release.version)
         dest.chmod(0o600)
         os.replace(dest, path)

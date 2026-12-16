@@ -18,9 +18,18 @@ jobs:
           sudo apt-get install -y --no-install-recommends gcc dpkg-dev libmpv-dev libegl-dev libwayland-dev libwayland-bin wayland-protocols python3-gi gir1.2-gtk-3.0 librsvg2-common libseccomp2 bubblewrap xvfb xauth gpgv python3-cryptography
       - run: bash package.sh
       - run: xvfb-run -a /usr/bin/python3 -m unittest -v
-      - run: |
-          ls -l /usr/bin/bwrap /usr/lib64 /etc/apparmor.d/*bwrap* || true
-          /usr/bin/bwrap --version
+      - name: Allow Bubblewrap user namespaces on the disposable Ubuntu runner
+        run: |
+          if ! bwrap --unshare-user --ro-bind / / /usr/bin/true; then
+            # Scoped to this executable on the runner. No change to system-wide
+            # restrictions. The DEB never ships or modifies AppArmor profiles.
+            sudo apparmor_parser -r <<'PROFILE'
+          abi <abi/4.0>,
+          profile hearth-ci-bwrap /usr/bin/bwrap flags=(unconfined) {
+            userns,
+          }
+          PROFILE
+          fi
       - run: /usr/bin/python3 smoke.py
       - run: /usr/bin/python3 verify_tools.py
         if: github.ref == 'refs/heads/hearth-1.0.2'
