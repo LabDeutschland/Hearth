@@ -37,8 +37,6 @@ struct wl_state {
 struct display_output {
     uint32_t wl_name;
     struct wl_output *wl_output;
-    char *name;
-    char *identifier;
 
     struct wl_state *state;
     struct wl_surface *surface;
@@ -68,7 +66,18 @@ static char *video_path;
 // never passes shell commands, general mpv options, paths or URLs in argv.
 static bool online, software, loop_video;
 static const char *volume;
+#ifdef HEARTH_CI_TRACE
+#include <execinfo.h>
+static void report_crash(int sig) {
+    void *stack[40];
+    int n = backtrace(stack, 40);
+    backtrace_symbols_fd(stack, n, 2);
+    _exit(128+sig);
+}
+static const int VERBOSE = 1;
+#else
 static const int VERBOSE = 0;
+#endif
 static const bool SHOW_OUTPUTS = false;
 
 static void exit_mpvpaper(int reason) {
@@ -133,7 +142,7 @@ static void frame_handle_done(void *data, struct wl_callback *callback, uint32_t
     // Render next frame
     if (output->redraw_needed && !atomic_load(&hold_frame)) {
         if (VERBOSE == 2)
-            cflp_info("%s is ready for MPV to render the next frame", output->name);
+            cflp_info("Output ready");
         render(output);
     }
 }
@@ -274,18 +283,8 @@ static int self_test(void) {
     return 0;
 }
 
-// Sync fence tracking wrapper to resolve libmpv memory/descriptor leaks by returning NULL
-static GLsync APIENTRY wrap_glFenceSync(GLenum condition, GLbitfield flags) {
-    (void)condition;
-    (void)flags;
-    return NULL;
-}
-
 static void *get_proc_address_mpv(void *ctx, const char *name) {
     (void)ctx;
-    if (strcmp(name, "glFenceSync") == 0) {
-        return (void *)wrap_glFenceSync; // Redirect to wrapper returning NULL
-    }
     return eglGetProcAddress(name);
 }
 
@@ -437,8 +436,6 @@ static void destroy_display_output(struct display_output *output) {
         wl_callback_destroy(output->frame_callback);
     wl_output_destroy(output->wl_output);
 
-    free(output->name);
-    free(output->identifier);
     free(output);
 }
 
@@ -459,7 +456,7 @@ static void layer_surface_configure(void *data, struct zwlr_layer_surface_v1 *su
                 output->height * output->scale);
         output->egl_surface = eglCreatePlatformWindowSurface(egl_display, egl_config, output->egl_window, NULL);
         if (!output->egl_surface) {
-            cflp_error("Failed to create EGL surface for %s %s", output->name, eglGetErrorString(eglGetError()));
+            cflp_error("Failed to create EGL surface %s", eglGetErrorString(eglGetError()));
             destroy_display_output(output);
             return;
         }
@@ -487,7 +484,7 @@ static void layer_surface_closed(void *data, struct zwlr_layer_surface_v1 *surfa
 
     struct display_output *output = data;
     if (VERBOSE)
-        cflp_info("Destroying output %s (%s)", output->name, output->identifier);
+        cflp_info("Destroying output");
     destroy_display_output(output);
 }
 
@@ -542,35 +539,9 @@ static void output_scale(void *data, struct wl_output *wl_output, int32_t scale)
     output->scale = scale;
 }
 
-static void output_name(void *data, struct wl_output *wl_output, const char *name) {
-    (void)wl_output;
-
-    struct display_output *output = data;
-    output->name = strdup(name);
-}
-
-static void output_description(void *data, struct wl_output *wl_output, const char *description) {
-    (void)wl_output;
-
-    struct display_output *output = data;
-
-    // wlroots currently sets the description to `make model serial (name)`
-    // Having `(name)` is redundant and must be removed to have a clean identifier.
-    // If this changes in the future, this will need to be modified.
-    const char *paren = strrchr(description, '(');
-    if (paren) {
-        size_t length = paren - description;
-        output->identifier = calloc(length, sizeof(char));
-        if (!output->identifier) {
-            cflp_warning("Failed to allocate output identifier");
-            return;
-        }
-        strncpy(output->identifier, description, length);
-        output->identifier[length - 1] = '\0';
-    } else {
-        output->identifier = strdup(description);
-    }
-}
+// The wallpaper spans all outputs. Do not retain display names or serials.
+static void output_name(void *data, struct wl_output *out, const char *name) {}
+static void output_description(void *data, struct wl_output *out, const char *desc) {}
 
 static const struct wl_output_listener output_listener = {
     .geometry = output_geometry,
@@ -609,7 +580,7 @@ static void handle_global_remove(void *data, struct wl_registry *registry, uint3
     struct display_output *output, *tmp;
     wl_list_for_each_safe(output, tmp, &state->outputs, link) {
         if (output->wl_name == name) {
-            cflp_info("Destroying output %s (%s)", output->name, output->identifier);
+            cflp_info("Destroying output");
             destroy_display_output(output);
             break;
         }
@@ -624,6 +595,9 @@ static const struct wl_registry_listener registry_listener = {
 
 int main(int argc, char **argv) {
     setbuf(stdout, NULL);
+#ifdef HEARTH_CI_TRACE
+    signal(SIGSEGV, report_crash);
+#endif
     if (argc != 5 && argc != 6) return 2;
     online = !strcmp(argv[1], "stream");
     volume = argv[2];
@@ -749,7 +723,7 @@ int main(int argc, char **argv) {
                     // Avoid crash when output is destroyed
                     if (output->egl_window && output->egl_surface) {
                         if (VERBOSE == 2)
-                            cflp_info("MPV is ready to render the next frame for %s", output->name);
+                            cflp_info("MPV ready");
                         render(output);
                     }
                 } else {

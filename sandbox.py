@@ -186,14 +186,20 @@ def launch(profile, command, *, files=None, data=None, work=None, software=False
     with ExitStack() as stack:
         policy = filter_fd(stack, profile)
         fds = [policy]
-        if data is not None:
+        def bind_data(dest, data):
             fd = os.memfd_create("hearth-input")
             stack.callback(os.close, fd)
             if os.write(fd, data) != len(data):
                 raise IsolationError()
             os.lseek(fd, 0, 0)
-            args.extend(("--ro-bind-data", str(fd), "/run/source"))
+            args.extend(("--ro-bind-data", str(fd), dest))
             fds.append(fd)
+        # Desktop libraries may need getpwuid(). Supply one synthetic record.
+        if profile in DESKTOP or profile == "media-test":
+            bind_data("/etc/passwd", f"hearth:x:{os.getuid()}:{os.getgid()}::/tmp/home:/bin/false\n".encode())
+            bind_data("/etc/group", f"hearth:x:{os.getgid()}:\n".encode())
+        if data is not None:
+            bind_data("/run/source", data)
         args.extend(("--chdir", "/work", "--seccomp", str(policy), "--"))
         return subprocess.Popen(args + command, env=minimal_env(profile in ONLINE),
                                 stdin=stdin, stdout=stdout, stderr=stderr, cwd="/",

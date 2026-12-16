@@ -34,7 +34,10 @@ jobs:
         if: always() && github.ref == 'refs/heads/hearth-1.0.2'
       - run: xvfb-run -a /usr/bin/python3 -m unittest -v
         if: always()
-      - run: bash ci-wayland.sh
+      - run: |
+          sed -i 's/^gcc /gcc -g -rdynamic -DHEARTH_CI_TRACE /' compile.sh
+          bash compile.sh
+          bash ci-wayland.sh
         if: always()
       - name: Check packaged CLI and dependencies
         if: always()
