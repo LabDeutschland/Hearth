@@ -30,25 +30,26 @@ finally:
     focus.terminate()
     focus.wait(timeout=5)
 
-p = playback.start(str(sandbox.ROOT/"alpine.mp4"), 30, True, "1080", True)
-try:
+for software in (True, False):
+    p = playback.start(str(sandbox.ROOT/"alpine.mp4"), 30, True, "1080", software)
     try:
-        wait_for(p.stdout, (b"HEARTH_READY",))
-    except RuntimeError:
-        print("Player status", p.poll(), flush=True)
-        raise
-    sinks = subprocess.check_output(["pactl", "list", "short", "sink-inputs"])
-    if not sinks.strip():
-        raise RuntimeError("No audio stream on the test sink")
-    for mode in (101, 102, 103, 104, 60, 102):
-        p.stdin.write(bytes([mode]))
-        p.stdin.flush()
-        time.sleep(.15)
-    assert p.poll() is None
-    p.stdin.close()
-    assert p.wait(timeout=8) == 0
-    print("Wayland layer, focus observer, demo, audio stream and player controls OK")
-finally:
-    if p.poll() is None:
-        os.killpg(p.pid, signal.SIGTERM)
-        p.wait(timeout=5)
+        try:
+            wait_for(p.stdout, (b"HEARTH_READY",))
+        except RuntimeError:
+            print("Player status", p.poll(), flush=True)
+            raise
+        sinks = subprocess.check_output(["pactl", "list", "short", "sink-inputs"])
+        if not sinks.strip():
+            raise RuntimeError("No audio stream on the test sink")
+        for mode in (101, 102, 103, 104, 60, 102):
+            p.stdin.write(bytes([mode]))
+            p.stdin.flush()
+            time.sleep(.15)
+        assert p.poll() is None
+        p.stdin.close()
+        assert p.wait(timeout=8) == 0
+        print("Wayland layer, focus observer, demo, audio stream and player controls OK")
+    finally:
+        if p.poll() is None:
+            os.killpg(p.pid, signal.SIGTERM)
+            p.wait(timeout=5)

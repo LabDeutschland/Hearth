@@ -66,18 +66,7 @@ static char *video_path;
 // never passes shell commands, general mpv options, paths or URLs in argv.
 static bool online, software, loop_video;
 static const char *volume;
-#ifdef HEARTH_CI_TRACE
-#include <execinfo.h>
-static void report_crash(int sig) {
-    void *stack[40];
-    int n = backtrace(stack, 40);
-    backtrace_symbols_fd(stack, n, 2);
-    _exit(128+sig);
-}
-static const int VERBOSE = 1;
-#else
 static const int VERBOSE = 0;
-#endif
 static const bool SHOW_OUTPUTS = false;
 
 static void exit_mpvpaper(int reason) {
@@ -213,6 +202,7 @@ static void set_init_mpv_options(bool testing) {
     option("volume", volume);
     option("loop-file", loop_video ? "inf" : "no");
     option("hwdec", software ? "no" : "auto-safe");
+    if (software) option("gpu-hwdec-interop", "no");
     option("vo", testing ? "null" : "libmpv");
     if (testing) option("ao", "null");
     if (!online) {
@@ -297,7 +287,7 @@ static void render_update_callback(void *callback_ctx) {
     }
 }
 
-static void init_mpv(const struct wl_state *state) {
+static void init_mpv(void) {
     int mpv_err;
 
     mpv = mpv_create();
@@ -316,7 +306,8 @@ static void init_mpv(const struct wl_state *state) {
 
     // Have mpv render onto egl context
     mpv_render_param params[] = {
-        {MPV_RENDER_PARAM_WL_DISPLAY, state->display},
+        // EGL owns our Wayland connection. Giving libmpv a second handle
+        // triggers libva-wayland initialization even on software-only systems.
         {MPV_RENDER_PARAM_API_TYPE, MPV_RENDER_API_TYPE_OPENGL},
         {MPV_RENDER_PARAM_OPENGL_INIT_PARAMS, &(mpv_opengl_init_params){
             .get_proc_address = get_proc_address_mpv,
@@ -595,9 +586,6 @@ static const struct wl_registry_listener registry_listener = {
 
 int main(int argc, char **argv) {
     setbuf(stdout, NULL);
-#ifdef HEARTH_CI_TRACE
-    signal(SIGSEGV, report_crash);
-#endif
     if (argc != 5 && argc != 6) return 2;
     online = !strcmp(argv[1], "stream");
     volume = argv[2];
@@ -636,7 +624,7 @@ int main(int argc, char **argv) {
         init_egl(&state);
         if (VERBOSE)
             cflp_success("EGL initialized");
-        init_mpv(&state);
+        init_mpv();
         init_threads();
         if (VERBOSE)
             cflp_success("MPV initialized");
