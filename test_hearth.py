@@ -69,10 +69,6 @@ class Controls(unittest.TestCase):
         self.w = self.open_window()
         self.video = Path(self.temp.name) / "Lagerfeuer mit Schnee ☃.mp4"
         self.video.touch()
-        self.helpers = Path(self.temp.name) / "bin"
-        self.helpers.mkdir()
-        for name in ("yt-dlp", "deno"):
-            (self.helpers / name).touch()
 
     def open_window(self):
         w = hearth.Hearth()
@@ -82,7 +78,7 @@ class Controls(unittest.TestCase):
 
     def begin(self, value):
         # Exercise the actual controller, substituting only the subprocess and its I/O.
-        with patch.object(hearth, "ENV", self.helpers.parent), \
+        with patch.object(hearth.components, "installed", return_value=True), \
              patch("hearth.subprocess.Popen") as player, patch("hearth.threading.Thread"):
             self.w.play(value)
             player.assert_called_once()
