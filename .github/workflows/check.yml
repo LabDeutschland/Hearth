@@ -18,4 +18,9 @@ jobs:
           sudo apt-get install -y --no-install-recommends gcc dpkg-dev libmpv-dev libegl-dev libwayland-dev libwayland-bin wayland-protocols python3-gi gir1.2-gtk-3.0 librsvg2-common libseccomp2 bubblewrap xvfb xauth gpgv python3-cryptography
       - run: bash package.sh
       - run: xvfb-run -a /usr/bin/python3 -m unittest -v
+      - run: |
+          ls -l /usr/bin/bwrap /usr/lib64 /etc/apparmor.d/*bwrap* || true
+          /usr/bin/bwrap --version
       - run: /usr/bin/python3 smoke.py
+      - run: /usr/bin/python3 verify_tools.py
+        if: github.ref == 'refs/heads/hearth-1.0.2'

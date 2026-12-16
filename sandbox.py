@@ -242,15 +242,16 @@ def worker(profile, params, **options):
     return reply
 
 
-def self_test():
+def self_test(debug=False):
     """Exercise namespace, socket policy, TLS trust store, libmpv and the demo offline."""
     from streams import record
+    err = None if debug else subprocess.DEVNULL
     for role in ("test", "fetch", "resolve", "verify"):
-        if worker(role, {"selftest": True}, limit=10) != {"ok": True}:
+        if worker(role, {"selftest": True}, stderr=err, limit=10) != {"ok": True}:
             raise IsolationError()
     sample = "https://test.googlevideo.com/videoplayback?"
     for mode, options in (("local", {"files": {"video": ROOT/"alpine.mp4"}}),
                           ("stream", {"data": record({"video": sample+"v", "audio": sample+"a"})})):
         cmd = ["/app/player", mode, "10", "once", "cpu", "--self-test"]
-        if run("media-test", cmd, limit=30).strip() != b"OK":
+        if run("media-test", cmd, stderr=err, limit=30, **options).strip() != b"OK":
             raise IsolationError()
