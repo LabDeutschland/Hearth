@@ -1,0 +1,94 @@
+name: Hearth checks
+on:
+  push:
+    branches: [main, hearth-1.0.2]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  ubuntu:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc dpkg-dev libmpv-dev libegl-dev libwayland-dev libwayland-bin wayland-protocols python3-gi gir1.2-gtk-3.0 librsvg2-common libseccomp2 bubblewrap xvfb xauth gpgv sway pulseaudio pulseaudio-utils libgl1-mesa-dri libegl-mesa0
+      - run: bash package.sh
+      - name: Allow Bubblewrap user namespaces on the disposable Ubuntu runner
+        run: |
+          if ! bwrap --unshare-user --ro-bind / / /usr/bin/true; then
+            # Scoped to this executable on the runner. No change to system-wide
+            # restrictions. The DEB never ships or modifies AppArmor profiles.
+            sudo apparmor_parser -r <<'PROFILE'
+          abi <abi/4.0>,
+          profile hearth-ci-bwrap /usr/bin/bwrap flags=(unconfined) {
+            userns,
+          }
+          PROFILE
+          fi
+      - run: /usr/bin/python3 smoke.py
+      - run: /usr/bin/python3 verify_tools.py
+        if: github.event_name == 'push' && github.repository == 'LabDeutschland/Hearth'
+      - run: xvfb-run -a /usr/bin/python3 -m unittest -v
+      - run: bash ci-wayland.sh
+      - name: Check packaged CLI and dependencies
+        run: |
+          sudo apt-get install -y --no-install-recommends "$PWD/../Hearth-1.0.2-amd64.deb"
+          hearth --version
+          hearth --self-test
+          /usr/bin/python3 -c 'from pathlib import Path; import updater; updater.verify_control(Path("../Hearth-1.0.2-amd64.deb").resolve(), "1.0.2")'
+      - name: Stage the tested Debian package
+        run: |
+          mkdir -p dist
+          cp ../Hearth-1.0.2-amd64.deb RELEASE.md dist/
+          cd dist
+          sha256sum Hearth-1.0.2-amd64.deb > SHA256SUMS
+          sha256sum --strict --check SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: hearth-amd64
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: ubuntu
+    if: >-
+      github.repository == 'LabDeutschland/Hearth' &&
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/main' &&
+      startsWith(github.event.head_commit.message, 'Release Hearth 1.0.2')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: hearth-amd64
+          path: dist
+      - name: Check release payload
+        working-directory: dist
+        run: |
+          test "$(sha256sum Hearth-1.0.2-amd64.deb)" = "$(cat SHA256SUMS)"
+          test "$(dpkg-deb -f Hearth-1.0.2-amd64.deb Package)" = hearth-wallpaper
+          test "$(dpkg-deb -f Hearth-1.0.2-amd64.deb Version)" = 1.0.2-1
+          test "$(dpkg-deb -f Hearth-1.0.2-amd64.deb Architecture)" = amd64
+      - name: Attest the tested build
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: dist/Hearth-1.0.2-amd64.deb
+          create-storage-record: false
+      - name: Publish the release with its checksum
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create v1.0.2 --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "Hearth 1.0.2" --notes-file RELEASE.md --latest \
+            Hearth-1.0.2-amd64.deb SHA256SUMS

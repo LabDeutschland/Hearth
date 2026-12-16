@@ -2,10 +2,57 @@
 import os
 import re
 import signal
+import sys
 import subprocess
+import resource
 import threading
 from pathlib import Path
 from urllib.parse import urlsplit, parse_qs
+
+ROOT = Path(__file__).resolve().parent
+if __name__ == "__main__":
+    if os.geteuid() == 0:
+        sys.exit("Run Hearth as your desktop user.")
+    sys.path.insert(0, str(ROOT))
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+
+import components
+import playback
+import sandbox
+import updater
+
+VERSION = "1.0.2"
+DEMO = ROOT / "alpine.mp4"
+
+
+def self_test():
+    sandbox.self_test()
+    return components.probe() if components.state() else {}
+
+
+def cli(command):
+    if command == "--version":
+        print("Hearth", VERSION)
+        return 0
+    try:
+        if command == "--self-test":
+            tools = self_test()
+            print("OK · Bubblewrap, seccomp, libmpv, TLS settings, demo video and audio")
+        elif command == "--update-tools":
+            tools = components.update()
+        else:
+            print("hearth [--version | --self-test | --update-tools]")
+            return 0 if command == "--help" else 2
+        print(" · ".join(f"{name} {version}" for name, version in tools.items()) or
+              "YouTube tools are optional and have not been set up.")
+        return 0
+    except Exception as exc:
+        print("Hearth check or update failed.", type(exc).__name__, file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__" and len(sys.argv) > 1:
+    sys.exit(cli(sys.argv[1]) if len(sys.argv) == 2 else 2)
 
 import gi
 gi.require_version("Gtk", "3.0")
@@ -21,12 +68,6 @@ from preferences import LANGUAGES, Preferences
 from strings_hearth import TEXT
 
 import autopause
-import updater
-
-VERSION = "1.0.1"
-ROOT = Path(__file__).resolve().parent
-ENV = Path.home() / ".local/share/hearth/youtube"
-DEMO = ROOT / "alpine.mp4"
 
 
 def source(value):
@@ -42,7 +83,8 @@ def source(value):
     except ValueError:
         raise ValueError("bad_url") from None
     key = None
-    if url.scheme == "https":
+    if (url.scheme == "https" and host and url.netloc.lower() in (host, host + ":443")
+            and not re.search(r"[\x00-\x20\\\x7f]", value) and len(value) <= 8192):
         if host == "youtu.be":
             key = url.path.strip("/")
         elif host in ("youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com"):
@@ -53,25 +95,6 @@ def source(value):
     if not key or not re.fullmatch(r"[a-zA-Z0-9_-]{11}", key):
         raise ValueError("bad_url")
     return "https://www.youtube.com/watch?v=" + key
-
-
-def command(value, volume, loop, quality):
-    opts=["volume="+str(volume),"loop-file="+("inf" if loop else "no"),
-          "hwdec=auto-safe","panscan=1","osc=no","osd-level=0","sub-auto=no","audio-file-auto=no"]
-    if value.startswith("https:"):
-        opts+=["ytdl=yes",f"ytdl-format=bv*[height<={quality}]+ba/b[height<={quality}]/b"]
-    else:
-        opts+=["ytdl=no"]
-    return [str(ROOT/"player"),"-l","background","-o"," ".join(opts),"ALL",value]
-
-def setup():
-    ENV.parent.mkdir(parents=True,exist_ok=True)
-    subprocess.run(["/usr/bin/python3","-m","venv",str(ENV)],check=True)
-    subprocess.run([str(ENV/"bin/python"),"-m","pip","--disable-pip-version-check","install",
-                    "--upgrade","--only-binary=:all:","yt-dlp[default]","deno>=2.3"],
-                   check=True,stdout=subprocess.DEVNULL)
-    for name in ("yt-dlp","deno"):
-        subprocess.run([str(ENV/"bin"/name),"--version"],check=True,stdout=subprocess.DEVNULL)
 
 
 CSS = b"""
@@ -277,7 +300,7 @@ class Hearth(Gtk.Window):
         self.soft.set_halign(Gtk.Align.START)
         r.pack_start(self.soft, True, True, 0)
         r = row()
-        self.update_button = button(r, "check_update", self.check_update, True)
+        self.update_button = button(r, "check_update", self.update_menu, True)
         button(r, "diagnostics", self.details).set_name("diagnostics")
 
     def tr(self, key):
@@ -316,7 +339,7 @@ class Hearth(Gtk.Window):
             self.save_error = False
         except OSError as exc:
             self.save_error = True
-            self.log.append(str(exc))
+            self.log.append(type(exc).__name__)
         self.render_status()
 
     def update_clear(self, *_):
@@ -435,25 +458,16 @@ class Hearth(Gtk.Window):
         if not os.getenv("WAYLAND_DISPLAY"):
             self.show_status("no_wayland")
             return
-        if value.startswith("https:") and not all((ENV / "bin" / n).is_file() for n in ("yt-dlp", "deno")):
+        if value.startswith("https:") and not components.installed():
             self.install(value)
             return
         self.stop()
         self.log = []
-        env = os.environ.copy()
-        env["PATH"] = str(ENV / "bin") + ":" + env.get("PATH", os.defpath)
-        args = command(value, int(self.level.get_value()), self.loop.get_active(), self.quality.get_active_id())
-        if self.soft.get_active():
-            env["LIBGL_ALWAYS_SOFTWARE"] = "1"
-            mesa = "/usr/share/glvnd/egl_vendor.d/50_mesa.json"
-            if Path(mesa).exists():
-                env["__EGL_VENDOR_LIBRARY_FILENAMES"] = mesa
-            args[4] = args[4].replace("hwdec=auto-safe", "hwdec=no")
         try:
-            p = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                 stderr=subprocess.STDOUT, env=env, start_new_session=True)
+            p = playback.start(value, int(self.level.get_value()), self.loop.get_active(),
+                               self.quality.get_active_id(), self.soft.get_active())
         except OSError as exc:
-            self.log.append(str(exc))
+            self.log.append(type(exc).__name__)
             self.show_status("launch_error")
             return
         self.proc = p
@@ -463,12 +477,10 @@ class Hearth(Gtk.Window):
         threading.Thread(target=self.monitor, args=(p,), daemon=True).start()
 
     def monitor(self, p):
-        for line in p.stdout:
-            s = line.decode(errors="replace").strip()
-            if "HEARTH_READY" in s:
-                GLib.idle_add(self.ready, p)
-            elif s and self.proc is p:
-                self.log = (self.log + [s[-500:]])[-35:]
+        with p.stdout as pipe:
+            for line in iter(lambda: pipe.readline(4096), b""):
+                if line.strip() == b"HEARTH_READY":
+                    GLib.idle_add(self.ready, p)
         GLib.idle_add(self.finished, p, p.wait())
 
     def ready(self, p):
@@ -491,7 +503,9 @@ class Hearth(Gtk.Window):
             if code == 0:
                 self.show_status("ended")
             else:
-                self.show_status("failed", code=code)
+                self.log.append("Player " + str(code))
+                self.show_status({71: "isolation_error", 72: "resolve_error",
+                                  73: "tool_error"}.get(code, "failed"), code=code)
 
     def send(self, n):
         if self.proc:
@@ -549,6 +563,58 @@ class Hearth(Gtk.Window):
         dialog.destroy()
         return ok
 
+    def tool_status(self):
+        try:
+            versions = components.versions()
+            if versions:
+                return "yt-dlp " + versions["yt-dlp"] + "  ·  Deno " + versions["deno"]
+            return self.tr("optional")
+        except Exception:
+            return self.tr("tool_error")
+
+    def update_menu(self):
+        if self.busy or self.update_phase:
+            return
+        dialog = Gtk.MessageDialog(transient_for=self, modal=True, buttons=Gtk.ButtonsType.NONE,
+                                   text=self.tr("check_update"))
+        dialog.format_secondary_text("Hearth " + VERSION + "\n" + self.tool_status() +
+                                     "\n\n" + self.tr("update_info"))
+        dialog.add_buttons(self.tr("close"), 0, self.tr("system"), 3, "yt-dlp + Deno", 2, "Hearth", 1)
+        result = dialog.run()
+        dialog.destroy()
+        if result == 1:
+            self.check_update()
+        elif result == 2:
+            self.install()
+        elif result == 3:
+            self.check_system()
+
+    def check_system(self):
+        self.update_phase = "apt_check"
+        self.render_update()
+
+        def run():
+            try:
+                packages = updater.system_updates()
+            except (OSError, subprocess.SubprocessError):
+                packages = None
+            GLib.idle_add(finished, packages)
+
+        def finished(packages):
+            self.update_phase = None
+            if self.closing:
+                return
+            self.render_update()
+            cmd = "sudo apt update && sudo apt upgrade"
+            summary = self.tr("apt_unknown" if packages is None else "apt_none")
+            if packages:
+                summary = self.tr("apt_found") + "\n" + ", ".join(packages)
+            if self.update_prompt(self.tr("system"), summary + "\n\n" + self.tr("apt") +
+                                  "\n\n" + cmd, "copy"):
+                Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text(cmd, -1)
+
+        threading.Thread(target=run, daemon=True).start()
+
     def check_update(self, release=None):
         if self.busy or self.update_phase or self.closing:
             return
@@ -586,6 +652,11 @@ class Hearth(Gtk.Window):
         elif self.update_prompt(self.tr("verified").format(version=release.version),
                                 self.tr("handoff"), "open_installer"):
             try:
+                updater.verify_bytes(result, release)
+            except (ValueError, OSError):
+                self.update_prompt(self.tr("download_error"), self.tr("retry_later"))
+                return
+            try:
                 if not open_installer(self, result):
                     raise OSError("No installer")
             except (GLib.Error, OSError):
@@ -612,9 +683,9 @@ class Hearth(Gtk.Window):
 
         def worker():
             try:
-                setup()
+                components.update()
             except Exception as exc:
-                GLib.idle_add(self.installed, url, str(exc))
+                GLib.idle_add(self.installed, url, type(exc).__name__)
             else:
                 GLib.idle_add(self.installed, url, None)
 
@@ -631,16 +702,39 @@ class Hearth(Gtk.Window):
         else:
             self.show_status("installed")
 
+    def run_test(self):
+        if self.busy or self.update_phase:
+            return
+        self.update_phase = "testing"
+        self.render_update()
+
+        def run():
+            try:
+                self_test()
+            except Exception:
+                GLib.idle_add(finished, False)
+            else:
+                GLib.idle_add(finished, True)
+
+        def finished(ok):
+            self.update_phase = None
+            if not self.closing:
+                self.render_update()
+                self.update_prompt(self.tr("test"), self.tr("test_ok" if ok else "test_failed") +
+                                   "\n\n" + self.tool_status())
+
+        threading.Thread(target=run, daemon=True).start()
+
     def details(self):
         dialog = Gtk.Dialog(title="Hearth · " + self.tr("diagnostics"), transient_for=self, modal=True)
-        dialog.add_buttons(self.tr("update"), 1, self.tr("close"), 0)
-        dialog.set_response_sensitive(1, not self.busy and not self.update_phase)
+        dialog.add_buttons(self.tr("test"), 2, self.tr("update"), 1, self.tr("close"), 0)
+        for key in (1, 2):
+            dialog.set_response_sensitive(key, not self.busy and not self.update_phase)
         view = Gtk.TextView(editable=False, wrap_mode=Gtk.WrapMode.WORD_CHAR)
-        info = ["Hearth " + VERSION] + [k + " = " + os.getenv(k, "–") for k in
-                                       ("XDG_CURRENT_DESKTOP", "XDG_SESSION_TYPE", "WAYLAND_DISPLAY")]
-        view.get_buffer().set_text("\n".join(info + ["", self.tr("privacy")] + self.log))
+        info = ["Hearth " + VERSION, self.tool_status(), "", self.tr("privacy")]
+        view.get_buffer().set_text("\n".join(info + [""] + self.log[-20:]))
         scroll = Gtk.ScrolledWindow()
-        scroll.set_size_request(520, 300)
+        scroll.set_size_request(520, 230)
         scroll.add(view)
         dialog.get_content_area().add(scroll)
         dialog.show_all()
@@ -648,6 +742,8 @@ class Hearth(Gtk.Window):
         dialog.destroy()
         if result == 1:
             self.install()
+        elif result == 2:
+            self.run_test()
 
 
 if __name__ == "__main__":

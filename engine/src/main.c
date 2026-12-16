@@ -13,7 +13,6 @@
 #include <sys/eventfd.h>
 
 #include "wlr-layer-shell-unstable-v1-client-protocol.h"
-#include "wlr-foreign-toplevel-management-unstable-v1-client-protocol.h"
 #include <wayland-client.h>
 #include <wayland-egl.h>
 
@@ -32,16 +31,12 @@ struct wl_state {
     struct wl_compositor *compositor;
     struct zwlr_layer_shell_v1 *layer_shell;
     struct wl_list outputs; // struct display_output::link
-    struct wl_list toplevel_handles;
-    char *monitor; // User selected output
     int surface_layer;
 };
 
 struct display_output {
     uint32_t wl_name;
     struct wl_output *wl_output;
-    char *name;
-    char *identifier;
 
     struct wl_state *state;
     struct wl_surface *surface;
@@ -57,15 +52,6 @@ struct display_output {
     struct wl_callback *frame_callback;
     bool redraw_needed;
 };
-
-struct toplevel_handle_state {
-    struct zwlr_foreign_toplevel_handle_v1 *handle;
-    char *title;
-    bool is_blocking;
-
-    struct wl_list link;
-};
-
 static EGLConfig egl_config;
 static EGLDisplay egl_display;
 static EGLContext egl_context;
@@ -75,86 +61,18 @@ static mpv_handle *mpv;
 static mpv_render_context *mpv_glcontext;
 static int wakeup_fd;
 static char *video_path;
-static char *mpv_options = "";
 
-static struct {
-    char **pauselist;
-    char **stoplist;
-
-    int argc;
-    char **argv_copy;
-    char *save_info;
-
-    int auto_pause;
-    int auto_stop;
-
-    bool list_paused;
-    bool auto_paused;
-    bool full_paused;
-    bool user_paused;
-    bool mpv_paused;
-
-    bool frame_ready;
-    bool stop_render_loop;
-
-} halt_info = {NULL, NULL, 0, NULL, NULL, 0, 0, 0, 0, 0, 0, 0, 0, 0};
-
-static pthread_t threads[6] = {0};
-static pthread_mutex_t halt_mutex = PTHREAD_MUTEX_INITIALIZER;
-
-
-static uint SLIDESHOW_TIME = 0;
-static bool SHOW_OUTPUTS = false;
-static int VERBOSE = 0;
-
-static void exit_cleanup() {
-
-    // Give mpv a chance to finish
-    halt_info.stop_render_loop = 1;
-    for (int trys=10; halt_info.stop_render_loop && trys > 0; trys--) {
-        usleep(10000);
-    }
-    // If render loop failed to stop it's self
-    if (halt_info.stop_render_loop && VERBOSE && pthread_self() != threads[0])
-        cflp_warning("Failed to quit mpv");
-
-    // Cancel all threads
-    for (uint i=0; threads[i] != 0; i++) {
-        if (pthread_self() != threads[i])
-            pthread_cancel(threads[i]);
-    }
-
-    if (mpv_glcontext)
-        mpv_render_context_free(mpv_glcontext);
-    if (mpv)
-        mpv_terminate_destroy(mpv);
-
-    if (egl_context)
-        eglDestroyContext(egl_display, egl_context);
-    if (egl_display)
-        eglTerminate(egl_display);
-
-    if (wakeup_fd >= 0)
-        close(wakeup_fd);
-}
+// The player accepts only this small, internal interface. The GTK controller
+// never passes shell commands, general mpv options, paths or URLs in argv.
+static bool online, software, loop_video;
+static const char *volume;
+static const int VERBOSE = 0;
+static const bool SHOW_OUTPUTS = false;
 
 static void exit_mpvpaper(int reason) {
-    if (VERBOSE)
-        cflp_info("Exiting mpvpaper");
-    exit_cleanup();
-    exit(reason);
-}
-
-static void *exit_by_pthread(void *_) {
-    exit_mpvpaper(EXIT_SUCCESS);
-    pthread_exit(NULL);
-}
-
-static void handle_signal(int signum) {
-    (void)signum;
-    // Separate thread to avoid crash
-    pthread_t thread;
-    pthread_create(&thread, NULL, exit_by_pthread, NULL);
+    // All resources belong to this short-lived child. Do not tear down the GL
+    // context from libmpv's event thread while another thread is rendering.
+    _exit(reason);
 }
 
 const static struct wl_callback_listener wl_surface_frame_listener;
@@ -210,15 +128,10 @@ static void frame_handle_done(void *data, struct wl_callback *callback, uint32_t
     // Display is ready for new frame
     output->frame_callback = NULL;
 
-    // Reset deadman switch timer
-    pthread_mutex_lock(&halt_mutex);
-    halt_info.frame_ready = 1;
-    pthread_mutex_unlock(&halt_mutex);
-
     // Render next frame
     if (output->redraw_needed && !atomic_load(&hold_frame)) {
         if (VERBOSE == 2)
-            cflp_info("%s is ready for MPV to render the next frame", output->name);
+            cflp_info("Output ready");
         render(output);
     }
 }
@@ -227,207 +140,9 @@ const static struct wl_callback_listener wl_surface_frame_listener = {
     .done = frame_handle_done,
 };
 
-static void stop_mpvpaper() {
 
-    // Save video position to arg -Z
-    const char *time_pos = mpv_get_property_string(mpv, "time-pos");
-    const char *playlist_pos = mpv_get_property_string(mpv, "playlist-pos");
-
-    char save_info[30];
-    snprintf(save_info, sizeof(save_info), "%s %s", time_pos, playlist_pos);
-
-    char **new_argv = calloc(halt_info.argc + 3, sizeof(char *)); // Plus 3 for adding in -Z
-    if (!new_argv) {
-        cflp_error("Failed to allocate new argv");
-        exit(EXIT_FAILURE);
-    }
-
-    uint i = 0;
-    for (i=0; i < halt_info.argc; i++) {
-        new_argv[i] = strdup(halt_info.argv_copy[i]);
-    }
-    new_argv[i] = strdup("-Z");
-    new_argv[i+1] = strdup(save_info);
-    new_argv[i+2] = NULL;
-
-    // Get the "real" cwd
-    char exe_dir[1024];
-    int cut_point = readlink("/proc/self/exe", exe_dir, sizeof(exe_dir));
-    for (uint i=cut_point; i > 1; i--) {
-        if (exe_dir[i] == '/') {
-            exe_dir[i+1] = '\0';
-            break;
-        }
-    }
-
-    exit_cleanup();
-
-    // Start holder script
-    execv(strcat(exe_dir, "mpvpaper-holder"), new_argv);
-
-    cflp_error("Failed to stop mpvpaper");
-    exit(EXIT_FAILURE);
-}
-
-// Allow pthread_cancel while sleeping
-static void pthread_sleep(uint time) {
-    pthread_setcancelstate(PTHREAD_CANCEL_ENABLE, NULL);
-    sleep(time);
-    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, NULL);
-}
-static void pthread_usleep(uint time) {
-    pthread_setcancelstate(PTHREAD_CANCEL_ENABLE, NULL);
-    usleep(time);
-    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, NULL);
-}
-
-// Update pause flags and mpv state safely
-static void update_mpv_pause_state(bool *pause_flag, bool new_flag_state, const char *reason) {
-    pthread_mutex_lock(&halt_mutex);
-
-    *pause_flag = new_flag_state;
-
-    bool call_pause = (
-        halt_info.list_paused ||
-        halt_info.auto_paused ||
-        halt_info.user_paused ||
-        halt_info.full_paused);
-
-    // Only command MPV if the aggregate state changes
-    if (call_pause != halt_info.mpv_paused) {
-        halt_info.mpv_paused = call_pause;
-
-        if (new_flag_state && reason && VERBOSE)
-            cflp_info("Pause triggered by: %s", reason);
-        else if (reason && VERBOSE)
-            cflp_info("Pause cleared by: %s", reason);
-
-        mpv_command_async(mpv, 0, (const char *[]){
-            "set",
-            "pause",
-            call_pause ? "yes" : "no",
-            NULL
-        });
-    }
-
-    pthread_mutex_unlock(&halt_mutex);
-}
-
-static char *check_watch_list(char **list) {
-
-    char pid_name[512] = {0};
-
-    for (uint i=0; list[i] != NULL; i++) {
-        snprintf(pid_name, sizeof(pid_name), "pidof %s > /dev/null", list[i]);
-
-        // Stop if program is open
-        if (!system(pid_name))
-            return list[i];
-    }
-    return NULL;
-}
-
-static void *monitor_pauselist(void *_) {
-    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, NULL);
-    bool list_paused = 0;
-
-    while (halt_info.pauselist) {
-
-        char *app = check_watch_list(halt_info.pauselist);
-        if (app && !list_paused && !halt_info.list_paused && !halt_info.mpv_paused) {
-            update_mpv_pause_state(&halt_info.list_paused, true, app);
-            list_paused = 1;
-        } else if (!app && list_paused) {
-            update_mpv_pause_state(&halt_info.list_paused, false, "Blocking Apps");
-            list_paused = 0;
-        }
-
-
-        pthread_sleep(1);
-    }
-    pthread_exit(NULL);
-}
-
-static void *monitor_stoplist(void *_) {
-    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, NULL);
-
-    while (halt_info.stoplist) {
-
-        char *app = check_watch_list(halt_info.stoplist);
-        if (app) {
-            if (VERBOSE)
-                cflp_info("Stopping for %s", app);
-            stop_mpvpaper();
-        }
-
-        pthread_sleep(1);
-    }
-    pthread_exit(NULL);
-}
-
-static void *handle_auto_pause(void *_) {
-    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, NULL);
-
-    while (halt_info.auto_pause) {
-
-        // Set deadman switch timer
-        pthread_mutex_lock(&halt_mutex);
-        halt_info.frame_ready = 0;
-        pthread_mutex_unlock(&halt_mutex);
-
-        pthread_sleep(2);
-
-        if (!halt_info.frame_ready && !halt_info.auto_paused && !halt_info.mpv_paused) {
-            update_mpv_pause_state(&halt_info.auto_paused, true, "Frame Callback");
-
-            while (!halt_info.frame_ready) {
-                pthread_usleep(10000);
-            }
-            if (halt_info.auto_paused)
-                update_mpv_pause_state(&halt_info.auto_paused, false, "Frame Callback");
-        }
-    }
-    pthread_exit(NULL);
-}
-
-static void *handle_auto_stop(void *_) {
-    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, NULL);
-
-    while (halt_info.auto_stop) {
-
-        // Set deadman switch timer
-        pthread_mutex_lock(&halt_mutex);
-        halt_info.frame_ready = 0;
-        pthread_mutex_unlock(&halt_mutex);
-
-        pthread_sleep(2);
-
-        // While annoying, pausing also causes the frame to not callback and must be ignored
-        if (!halt_info.frame_ready && !halt_info.mpv_paused) {
-            if (VERBOSE)
-                cflp_info("Stopping because mpvpaper is hidden");
-            stop_mpvpaper();
-        }
-    }
-    pthread_exit(NULL);
-}
-
-static void *handle_mpv_events(void *_) {
-    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, NULL);
-    int mpv_paused = 0;
-    time_t start_time = time(NULL);
-
-    const int MPV_OBSERVE_PAUSE = 1;
-    mpv_observe_property(mpv, MPV_OBSERVE_PAUSE, "pause", MPV_FORMAT_FLAG);
-
-    while (!halt_info.stop_render_loop) {
-        if (SLIDESHOW_TIME) {
-            if ((time(NULL) - start_time) >= SLIDESHOW_TIME) {
-                mpv_command_async(mpv, 0, (const char *[]){"playlist-next", NULL});
-                start_time = time(NULL);
-            }
-        }
-
+static void *handle_mpv_events(void *unused) {
+    for (;;) {
         // Hearth 1.0.1 (2026-12-15): private control pipe, 0..100 volume, 101 pause, 102 play, 103 hold video, 104 mute.
         struct pollfd control = {STDIN_FILENO, POLLIN, 0};
         if (poll(&control, 1, 0) > 0) {
@@ -440,104 +155,126 @@ static void *handle_mpv_events(void *_) {
                 hearth_mode(code);
             }
         }
-        mpv_event *event = mpv_wait_event(mpv, 0);
+        mpv_event *event = mpv_wait_event(mpv, 0.02);
         if(event->event_id==MPV_EVENT_PLAYBACK_RESTART)
             fprintf(stderr, "HEARTH_READY\n");
         if(event->event_id==MPV_EVENT_END_FILE && event->data &&
             ((mpv_event_end_file*)event->data)->reason==MPV_END_FILE_REASON_ERROR)
             _exit(3);
 
-        if (event->event_id == MPV_EVENT_SHUTDOWN) {
-            exit_mpvpaper(EXIT_SUCCESS);
-        } else if (event->event_id == MPV_EVENT_PROPERTY_CHANGE) {
-            if (event->reply_userdata == MPV_OBSERVE_PAUSE) {
-                mpv_get_property(mpv, "pause", MPV_FORMAT_FLAG, &mpv_paused);
-                if (mpv_paused) {
-                    // User paused
-                    if (!halt_info.list_paused && !halt_info.auto_paused && !halt_info.full_paused)
-                        update_mpv_pause_state(&halt_info.user_paused, true, NULL);
-                } else { // Clear paused checks if not paused
-                    update_mpv_pause_state(&halt_info.user_paused, false, NULL);
-                }
-            }
-        }
-
-        pthread_usleep(10000);
+        if (event->event_id == MPV_EVENT_SHUTDOWN)
+            _exit(0);
     }
-
-    mpv_unobserve_property(mpv, MPV_OBSERVE_PAUSE);
-
-    pthread_exit(NULL);
-}
-
-static void init_threads() {
-    uint id = 1;
-
-    pthread_create(&threads[id], NULL, handle_mpv_events, NULL);
-    id++;
-
-    // Thread for monitoring if mpvpaper is hidden
-    if (halt_info.auto_pause) {
-        pthread_create(&threads[id], NULL, handle_auto_pause, NULL);
-        id++;
-    } else if (halt_info.auto_stop) {
-        pthread_create(&threads[id], NULL, handle_auto_stop, NULL);
-        id++;
-    }
-
-    // Threads for monitoring watch lists
-    if (halt_info.pauselist) {
-        pthread_create(&threads[id], NULL, monitor_pauselist, NULL);
-        id++;
-    }
-    if (halt_info.stoplist) {
-        pthread_create(&threads[id], NULL, monitor_stoplist, NULL);
-        id++;
-    }
-}
-
-static void set_init_mpv_options(const struct wl_state *state) {
-    // Enable user control through terminal by default and configs
-    mpv_set_option_string(mpv, "input-default-bindings", "yes");
-    mpv_set_option_string(mpv, "input-terminal", "no");
-    mpv_set_option_string(mpv, "terminal", "yes");
-    mpv_set_option_string(mpv, "config", "no");
-    mpv_set_option_string(mpv, "background-color", "#00000000");
-
-    // Convenience options passed for slideshow mode
-    if (SLIDESHOW_TIME != 0) {
-        mpv_set_option_string(mpv, "loop", "yes");
-        mpv_set_option_string(mpv, "loop-playlist", "yes");
-    }
-
-    // Set mpv_options passed
-    if (strcmp(mpv_options, "") != 0) {
-        // Hearth 0.1, 2026-12-13: use options directly, without temporary files.
-        char *opts = strdup(mpv_options), *save = NULL;
-        for(char *p = strtok_r(opts, "\n", &save); p; p = strtok_r(NULL, "\n", &save)) {
-            char *value = strchr(p, '=');
-            if(value) {
-                *value++ = 0;
-                if (mpv_set_option_string(mpv, p, value) < 0)
-                    fprintf(stderr, "Option unavailable: %s\n", p);
-            }
-        }
-        free(opts);
-    }
-}
-
-// Sync fence tracking wrapper to resolve libmpv memory/descriptor leaks by returning NULL
-static GLsync APIENTRY wrap_glFenceSync(GLenum condition, GLbitfield flags) {
-    (void)condition;
-    (void)flags;
     return NULL;
+}
+
+static void init_threads(void) {
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, handle_mpv_events, NULL))
+        _exit(1);
+}
+
+static void option(const char *key, const char *value) {
+    if (mpv_set_option_string(mpv, key, value) < 0) {
+        fprintf(stderr, "Unsupported setting %s\n", key);
+        _exit(71);
+    }
+}
+
+static void read_field(FILE *file, char *out, size_t size) {
+    if (!fgets(out, size, file) || !strchr(out, '\n') || strchr(out, '\r'))
+        _exit(72);
+    out[strcspn(out, "\n")] = '\0';
+}
+
+static void set_init_mpv_options(bool testing) {
+    option("config", "no");
+    option("load-scripts", "no");
+    option("ytdl", "no");
+    option("osc", "no");
+    option("input-default-bindings", "no");
+    option("input-terminal", "no");
+    option("terminal", "no");
+    option("sub-auto", "no");
+    option("audio-file-auto", "no");
+    option("osd-level", "0");
+    option("panscan", "1");
+    option("volume", volume);
+    option("loop-file", loop_video ? "inf" : "no");
+    option("hwdec", software ? "no" : "auto-safe");
+    if (software) option("gpu-hwdec-interop", "no");
+    option("vo", testing ? "null" : "libmpv");
+    if (testing) option("ao", "null");
+    if (!online) {
+        option("access-references", "no");
+        video_path = "/input/video";
+        return;
+    }
+    option("tls-verify", "yes");
+    option("tls-ca-file", "/etc/ssl/certs/ca-certificates.crt");
+    static char video[32770], audio[32770], agent[514];
+    FILE *f = fopen("/run/source", "r");
+    if (!f) _exit(72);
+    read_field(f, video, sizeof video);
+    read_field(f, audio, sizeof audio);
+    read_field(f, agent, sizeof agent);
+    if (fgetc(f) != EOF || strncmp(video, "https://", 8) ||
+            (*audio && strncmp(audio, "https://", 8))) _exit(72);
+    fclose(f);
+    video_path = video;
+    if (*agent) option("user-agent", agent);
+    if (*audio) {
+        // Set a one-element array. Do not split signed URLs at ':' or ','.
+        mpv_node file = {.format = MPV_FORMAT_STRING, .u.string = audio};
+        mpv_node_list list = {.num = 1, .values = &file};
+        mpv_node array = {.format = MPV_FORMAT_NODE_ARRAY, .u.list = &list};
+        if (mpv_set_option(mpv, "audio-files", MPV_FORMAT_NODE, &array) < 0)
+            _exit(72);
+    }
+}
+
+static bool setting_is(const char *name, const char *value) {
+    char *result = mpv_get_property_string(mpv, name);
+    bool ok = result && !strcmp(result, value);
+    mpv_free(result);
+    return ok;
+}
+
+// Check the same libmpv options as the real player without needing Wayland.
+// The stream test never loads the supplied URLs. Local mode decodes our demo.
+static int self_test(void) {
+    mpv = mpv_create();
+    if (!mpv) return 11;
+    set_init_mpv_options(true);
+    if (mpv_initialize(mpv) < 0) return 12;
+    if (!setting_is("options/ytdl", "no")) return 13;
+    if (!setting_is("options/load-scripts", "no")) return 14;
+    if (online) {
+        if (!setting_is("options/tls-verify", "yes")) return 15;
+        mpv_node files = {0};
+        if (mpv_get_property(mpv, "options/audio-files", MPV_FORMAT_NODE, &files) < 0 ||
+            files.format != MPV_FORMAT_NODE_ARRAY || files.u.list->num != 1) return 16;
+        mpv_free_node_contents(&files);
+    } else {
+        if (mpv_command(mpv, (const char *[]){"loadfile", video_path, NULL}) < 0) return 17;
+        for (int i = 0; ; ++i) {
+            mpv_event *e = mpv_wait_event(mpv, .1);
+            if (e->event_id == MPV_EVENT_PLAYBACK_RESTART) break;
+            if (i > 250 || e->event_id == MPV_EVENT_END_FILE) return 18;
+        }
+        char *video = mpv_get_property_string(mpv, "video-codec");
+        char *audio = mpv_get_property_string(mpv, "audio-codec-name");
+        if (!video || !audio) return 19;
+        mpv_free(video);
+        mpv_free(audio);
+    }
+    mpv_terminate_destroy(mpv);
+    puts("OK");
+    return 0;
 }
 
 static void *get_proc_address_mpv(void *ctx, const char *name) {
     (void)ctx;
-    if (strcmp(name, "glFenceSync") == 0) {
-        return (void *)wrap_glFenceSync; // Redirect to wrapper returning NULL
-    }
     return eglGetProcAddress(name);
 }
 
@@ -550,7 +287,7 @@ static void render_update_callback(void *callback_ctx) {
     }
 }
 
-static void init_mpv(const struct wl_state *state) {
+static void init_mpv(void) {
     int mpv_err;
 
     mpv = mpv_create();
@@ -559,7 +296,7 @@ static void init_mpv(const struct wl_state *state) {
         exit_mpvpaper(EXIT_FAILURE);
     }
 
-    set_init_mpv_options(state);
+    set_init_mpv_options(false);
 
     mpv_err = mpv_initialize(mpv);
     if (mpv_err < 0) {
@@ -567,21 +304,10 @@ static void init_mpv(const struct wl_state *state) {
         exit_mpvpaper(EXIT_FAILURE);
     }
 
-
-
-    // Force libmpv vo as nothing else will work
-    char *vo_option = mpv_get_property_string(mpv, "options/vo");
-    if (strcmp(vo_option, "libmpv") != 0) {
-        if (strcmp(vo_option, "") != 0) {
-            cflp_warning("mpvpaper does not support any other vo than \"libmpv\"");
-        }
-        mpv_set_option_string(mpv, "vo", "libmpv");
-    }
-    mpv_free(vo_option);
-
     // Have mpv render onto egl context
     mpv_render_param params[] = {
-        {MPV_RENDER_PARAM_WL_DISPLAY, state->display},
+        // EGL owns our Wayland connection. Giving libmpv a second handle
+        // triggers libva-wayland initialization even on software-only systems.
         {MPV_RENDER_PARAM_API_TYPE, MPV_RENDER_API_TYPE_OPENGL},
         {MPV_RENDER_PARAM_OPENGL_INIT_PARAMS, &(mpv_opengl_init_params){
             .get_proc_address = get_proc_address_mpv,
@@ -592,24 +318,6 @@ static void init_mpv(const struct wl_state *state) {
     if (mpv_err < 0) {
         cflp_error("Failed to initialize mpv GL context, %s", mpv_error_string(mpv_err));
         exit_mpvpaper(EXIT_FAILURE);
-    }
-
-    // Restore video position after auto stop event
-    char *default_start = NULL;
-    if (halt_info.save_info) {
-
-        char time_pos[10];
-        char playlist_pos[10];
-        sscanf(halt_info.save_info, "%s %s", time_pos, playlist_pos);
-
-        if (VERBOSE)
-            cflp_info("Restoring previous time: %s and playlist position: %s", time_pos, playlist_pos);
-        // Save default start pos
-        default_start = mpv_get_property_string(mpv, "start");
-        // Restore video position
-        mpv_command(mpv, (const char *[]){"set", "start", time_pos, NULL});
-        // Recover playlist pos, that is if it's not shuffled...
-        mpv_command(mpv, (const char *[]){"set", "playlist-start", playlist_pos, NULL});
     }
 
     mpv_err = mpv_command(mpv, (const char *[]){"loadfile", video_path, NULL});
@@ -629,15 +337,6 @@ static void init_mpv(const struct wl_state *state) {
         }
         event = mpv_wait_event(mpv, 1);
     }
-    if (VERBOSE)
-        cflp_info("Loaded %s", video_path);
-
-    // Return start pos to default
-    if (default_start) {
-        mpv_command(mpv, (const char *[]){"set", "start", default_start, NULL});
-        mpv_free(default_start);
-    }
-
     // mpv must never idle
     mpv_command(mpv, (const char *[]){"set", "idle", "no", NULL});
 
@@ -708,158 +407,6 @@ static void init_egl(struct wl_state *state) {
     }
 }
 
-static struct toplevel_handle_state *match_toplevel_handle(struct wl_state *wl_state,
-        struct zwlr_foreign_toplevel_handle_v1 *toplevel_handle) {
-
-    struct toplevel_handle_state *handle_state;
-    wl_list_for_each(handle_state, &wl_state->toplevel_handles, link) {
-
-        if(handle_state->handle == toplevel_handle)
-            return handle_state;
-    }
-
-    return NULL;
-}
-
-static void toplevel_title(void *data, struct zwlr_foreign_toplevel_handle_v1 *toplevel_handle,
-        const char *title) {
-
-    struct wl_state *wl_state = data;
-
-    struct toplevel_handle_state *handle_state = match_toplevel_handle(wl_state, toplevel_handle);
-    if (!handle_state) return;
-
-    if (handle_state->title) free(handle_state->title);
-
-    handle_state->title = strdup(title);
-}
-
-static void toplevel_app_id(void *data, struct zwlr_foreign_toplevel_handle_v1 *toplevel_handle,
-        const char *app_id) { /* NOP */ }
-
-static void toplevel_output_enter(void *data, struct zwlr_foreign_toplevel_handle_v1 *toplevel_handle,
-        struct wl_output *output) { /* NOP */ }
-
-static void toplevel_output_leave(void *data, struct zwlr_foreign_toplevel_handle_v1 *toplevel_handle,
-        struct wl_output *output) { /* NOP */ }
-
-static void check_handle_blocking(struct toplevel_handle_state *handle_state, struct wl_state *wl_state,
-        bool currently_blocking) {
-
-    if (handle_state->is_blocking != currently_blocking) {
-        handle_state->is_blocking = currently_blocking;
-
-        // Calculate if ANY window is still blocking the screen
-        bool any_blocking = false;
-        struct toplevel_handle_state *iter_handle;
-        wl_list_for_each(iter_handle, &wl_state->toplevel_handles, link) {
-            if (iter_handle->is_blocking) {
-                any_blocking = true;
-                break;
-            }
-        }
-
-        if (any_blocking) {
-            if (halt_info.auto_stop) {
-                if (VERBOSE)
-                    cflp_info("Stopping for %s", iter_handle->title);
-
-                stop_mpvpaper();
-            }
-            if (!halt_info.full_paused && !halt_info.mpv_paused)
-                update_mpv_pause_state(&halt_info.full_paused, true, iter_handle->title);
-
-        } else { // No windows are blocking anymore
-            update_mpv_pause_state(&halt_info.full_paused, false, "Blocking Windows");
-        }
-    }
-}
-
-static void toplevel_state(void *data, struct zwlr_foreign_toplevel_handle_v1 *toplevel_handle,
-        struct wl_array *state) {
-
-    struct wl_state *wl_state = data;
-    struct toplevel_handle_state *handle_state = match_toplevel_handle(wl_state, toplevel_handle);
-    if (!handle_state) return;
-
-    uint32_t *s;
-    bool currently_blocking = false;
-
-    wl_array_for_each(s, state) {
-        if (*s == ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_STATE_FULLSCREEN) {
-            if (halt_info.auto_pause == 2 || halt_info.auto_pause == 3 ||
-                halt_info.auto_stop == 2 || halt_info.auto_stop == 3) {
-                currently_blocking = true;
-                break;
-            }
-        } else if (*s == ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_STATE_MAXIMIZED) {
-            if (halt_info.auto_pause == 3 || halt_info.auto_stop == 3) {
-                currently_blocking = true;
-                break;
-            }
-        } else if (*s == ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_STATE_ACTIVATED) {
-            if (halt_info.auto_pause == 4 || halt_info.auto_stop == 4) {
-                currently_blocking = true;
-                break;
-            }
-        }
-    }
-
-    check_handle_blocking(handle_state, wl_state, currently_blocking);
-}
-
-static void toplevel_done(void *data, struct zwlr_foreign_toplevel_handle_v1 *toplevel_handle) { /* NOP */ }
-
-static void toplevel_closed(void *data, struct zwlr_foreign_toplevel_handle_v1 *toplevel_handle) {
-
-    struct wl_state *wl_state = data;
-
-    struct toplevel_handle_state *handle_state = match_toplevel_handle(wl_state, toplevel_handle);
-    if (!handle_state) return;
-
-    if(handle_state->is_blocking)
-        check_handle_blocking(handle_state, wl_state, false);
-
-    // Destroy handle
-    wl_list_remove(&handle_state->link);
-    free(handle_state->title);
-    free(handle_state);
-}
-
-static void toplevel_parent(void *data, struct zwlr_foreign_toplevel_handle_v1 *toplevel_handle,
-        struct zwlr_foreign_toplevel_handle_v1 *parent) { /* NOP */ }
-
-static const struct zwlr_foreign_toplevel_handle_v1_listener toplevel_handle_listener = {
-    .title = toplevel_title,
-    .app_id = toplevel_app_id,
-    .output_enter = toplevel_output_enter,
-    .output_leave = toplevel_output_leave,
-    .state = toplevel_state,
-    .done = toplevel_done,
-    .closed = toplevel_closed,
-    .parent = toplevel_parent,
-};
-
-static void toplevel_created(void *data, struct zwlr_foreign_toplevel_manager_v1 *toplevel_manager,
-        struct zwlr_foreign_toplevel_handle_v1 *toplevel_handle) {
-
-    struct wl_state *state = data;
-
-    struct toplevel_handle_state *handle_state = calloc(1, sizeof(struct toplevel_handle_state));
-
-    handle_state->handle = toplevel_handle;
-    wl_list_insert(&state->toplevel_handles, &handle_state->link);
-
-    zwlr_foreign_toplevel_handle_v1_add_listener(handle_state->handle, &toplevel_handle_listener, state);
-}
-
-static void toplevel_finished(void *data, struct zwlr_foreign_toplevel_manager_v1 *toplevel_manager) { /* NOP */ }
-
-static const struct zwlr_foreign_toplevel_manager_v1_listener toplevel_manager_listener = {
-    .toplevel = toplevel_created,
-    .finished = toplevel_finished,
-};
-
 static void destroy_display_output(struct display_output *output) {
     if (!output) return;
 
@@ -880,8 +427,6 @@ static void destroy_display_output(struct display_output *output) {
         wl_callback_destroy(output->frame_callback);
     wl_output_destroy(output->wl_output);
 
-    free(output->name);
-    free(output->identifier);
     free(output);
 }
 
@@ -902,7 +447,7 @@ static void layer_surface_configure(void *data, struct zwlr_layer_surface_v1 *su
                 output->height * output->scale);
         output->egl_surface = eglCreatePlatformWindowSurface(egl_display, egl_config, output->egl_window, NULL);
         if (!output->egl_surface) {
-            cflp_error("Failed to create EGL surface for %s %s", output->name, eglGetErrorString(eglGetError()));
+            cflp_error("Failed to create EGL surface %s", eglGetErrorString(eglGetError()));
             destroy_display_output(output);
             return;
         }
@@ -930,7 +475,7 @@ static void layer_surface_closed(void *data, struct zwlr_layer_surface_v1 *surfa
 
     struct display_output *output = data;
     if (VERBOSE)
-        cflp_info("Destroying output %s (%s)", output->name, output->identifier);
+        cflp_info("Destroying output");
     destroy_display_output(output);
 }
 
@@ -973,41 +518,9 @@ static void output_done(void *data, struct wl_output *wl_output) {
 
     struct display_output *output = data;
 
-    // Find what monitors are listed seprated by spaces
-    char *monitor_copy = strdup(output->state->monitor);
-    bool name_ok = false;
-
-    for (char *tok = strtok(monitor_copy, " \t"); tok; tok = strtok(NULL, " \t")) {
-        if (strcmp(tok, output->name) == 0) {
-            name_ok = true;
-            break;
-        }
-    }
-    free(monitor_copy);
-
-    if (output->identifier) // Some compositors don't have an identifier for some reason
-        name_ok = name_ok || (output->identifier[0] && strstr(output->state->monitor, output->identifier) != NULL);
-
-    // Check for all other outputs types
-    name_ok = name_ok ||
-        strcmp(output->state->monitor, "*") == 0 ||
-        strcasecmp(output->state->monitor, "all") == 0;
-
-
-    if (name_ok && !output->layer_surface) {
-        if (VERBOSE)
-            cflp_info("Output %s (%s) selected", output->name, output->identifier);
+    // Hearth always uses all outputs, including unnamed headless displays.
+    if (!output->layer_surface)
         create_layer_surface(output);
-    }
-    if (!name_ok || (strcmp(output->state->monitor, "") == 0)) {
-        if (SHOW_OUTPUTS) {
-            if (output->name && output->identifier)
-                cflp_info("Output: %s  Identifier: %s", output->name, output->identifier);
-            else if (output->name)
-                cflp_info("Output: %s", output->name);
-        }
-        destroy_display_output(output);
-    }
 }
 
 static void output_scale(void *data, struct wl_output *wl_output, int32_t scale) {
@@ -1017,35 +530,9 @@ static void output_scale(void *data, struct wl_output *wl_output, int32_t scale)
     output->scale = scale;
 }
 
-static void output_name(void *data, struct wl_output *wl_output, const char *name) {
-    (void)wl_output;
-
-    struct display_output *output = data;
-    output->name = strdup(name);
-}
-
-static void output_description(void *data, struct wl_output *wl_output, const char *description) {
-    (void)wl_output;
-
-    struct display_output *output = data;
-
-    // wlroots currently sets the description to `make model serial (name)`
-    // Having `(name)` is redundant and must be removed to have a clean identifier.
-    // If this changes in the future, this will need to be modified.
-    const char *paren = strrchr(description, '(');
-    if (paren) {
-        size_t length = paren - description;
-        output->identifier = calloc(length, sizeof(char));
-        if (!output->identifier) {
-            cflp_warning("Failed to allocate output identifier");
-            return;
-        }
-        strncpy(output->identifier, description, length);
-        output->identifier[length - 1] = '\0';
-    } else {
-        output->identifier = strdup(description);
-    }
-}
+// The wallpaper spans all outputs. Do not retain display names or serials.
+static void output_name(void *data, struct wl_output *out, const char *name) {}
+static void output_description(void *data, struct wl_output *out, const char *desc) {}
 
 static const struct wl_output_listener output_listener = {
     .geometry = output_geometry,
@@ -1075,13 +562,6 @@ static void handle_global(void *data, struct wl_registry *registry, uint32_t nam
     } else if (strcmp(interface, zwlr_layer_shell_v1_interface.name) == 0) {
         state->layer_shell = wl_registry_bind(registry, name, &zwlr_layer_shell_v1_interface, 1);
     }
-    if (halt_info.auto_pause > 1 || halt_info.auto_stop > 1) {
-        if (strcmp(interface, zwlr_foreign_toplevel_manager_v1_interface.name) == 0) {
-            struct zwlr_foreign_toplevel_manager_v1 *toplevel_manager;
-            toplevel_manager = wl_registry_bind(registry, name, &zwlr_foreign_toplevel_manager_v1_interface, 3);
-            zwlr_foreign_toplevel_manager_v1_add_listener(toplevel_manager, &toplevel_manager_listener, state);
-        }
-    }
 }
 
 static void handle_global_remove(void *data, struct wl_registry *registry, uint32_t name) {
@@ -1091,7 +571,7 @@ static void handle_global_remove(void *data, struct wl_registry *registry, uint3
     struct display_output *output, *tmp;
     wl_list_for_each_safe(output, tmp, &state->outputs, link) {
         if (output->wl_name == name) {
-            cflp_info("Destroying output %s (%s)", output->name, output->identifier);
+            cflp_info("Destroying output");
             destroy_display_output(output);
             break;
         }
@@ -1103,319 +583,23 @@ static const struct wl_registry_listener registry_listener = {
     .global_remove = handle_global_remove,
 };
 
-static char **get_watch_list(char *path_name) {
-
-    FILE *file = fopen(path_name, "r");
-    if (file) {
-        // Dynamically realloc for each program added to list
-        char app[512];
-        char **list = NULL;
-        uint i = 0;
-        for (i=0; fscanf(file, "%511s", app) != EOF; i++) {
-            list = realloc(list, (i+1) * sizeof(char *));
-            if (!list) {
-                cflp_error("Failed to reallocate watch list");
-                exit(EXIT_FAILURE);
-            }
-            list[i] = strdup(app);
-        }
-        // Null terminate
-        list = realloc(list, (i+1) * sizeof(char *));
-        list[i] = NULL;
-
-        fclose(file);
-        // If any app found
-        if (list[0])
-            return list;
-    }
-    return NULL;
-}
-
-static void copy_argv(int argc, char *argv[]) {
-    halt_info.argc = argc;
-    halt_info.argv_copy = calloc(argc+1, sizeof(char *));
-    if (!halt_info.argv_copy) {
-        cflp_error("Failed to allocate argv copy");
-        exit(EXIT_FAILURE);
-    }
-
-    int j = 0;
-    for (uint i=0; i < argc; i++) {
-        if (strcmp(argv[i], "-Z") == 0) { // Remove hidden opt
-            i++; // Skip optind
-            halt_info.argc -= 2;
-        } else {
-            halt_info.argv_copy[j] = strdup(argv[i]);
-            j++;
-        }
-    }
-}
-
-static void set_watch_lists() {
-    const char *home_dir = getenv("HOME");
-
-    char *pause_path = NULL;
-    if (asprintf(&pause_path, "%s/.config/mpvpaper/pauselist", home_dir) < 0) {
-        cflp_error("Failed to create file path for pauselist");
-        exit(EXIT_FAILURE);
-    }
-    halt_info.pauselist = get_watch_list(pause_path);
-    free(pause_path);
-
-    char *stop_path = NULL;
-    if (asprintf(&stop_path, "%s/.config/mpvpaper/stoplist", home_dir) < 0) {
-        cflp_error("Failed to create file path for stoplist");
-        exit(EXIT_FAILURE);
-    }
-    halt_info.stoplist = get_watch_list(stop_path);
-    free(stop_path);
-
-    if (VERBOSE && halt_info.pauselist)
-        cflp_info("pauselist found and will be monitored");
-    if (VERBOSE && halt_info.stoplist)
-        cflp_info("stoplist found and will be monitored");
-}
-
-static void parse_command_line(int argc, char **argv, struct wl_state *state) {
-
-    static struct option long_options[] = {
-        {"help", no_argument, NULL, 'h'},
-        {"help-output", no_argument, NULL, 'd'},
-        {"verbose", no_argument, NULL, 'v'},
-        {"fork", no_argument, NULL, 'f'},
-        {"auto-pause", no_argument, NULL, 'p'},
-        {"auto-stop", no_argument, NULL, 's'},
-        {"auto-mode", required_argument, NULL, 'a'},
-        {"slideshow", required_argument, NULL, 'n'},
-        {"layer", required_argument, NULL, 'l'},
-        {"mpv-options", required_argument, NULL, 'o'},
-        {0, 0, 0, 0}
-    };
-
-    const char *usage =
-        "Usage: mpvpaper [options] <output> <url|path filename>\n"
-        "\n"
-        "Example: mpvpaper -vs -a full -o \"no-audio loop\" DP-2 /path/to/video\n"
-        "\n"
-        "Options:\n"
-        "--help         -h              Displays this help message\n"
-        "--help-output  -d              Displays all available <output> and quits\n"
-        "--verbose      -v              Be more verbose (-vv for higher verbosity)\n"
-        "--fork         -f              Forks mpvpaper so you can close the terminal\n"
-        "--auto-pause   -p              Automagically* pause mpv when the wallpaper is hidden\n"
-        "                               Reduces CPU usage seamlessly\n"
-        "--auto-stop    -s              Automagically* stop mpv when the wallpaper is hidden\n"
-        "                               Reduces CPU/RAM usage more abruptly\n"
-        "--auto-mode    -a <mode>       Extend auto-pause/stop to trigger when any window is\n"
-        "                               <FULL>(fullscreen) | <MAX>(fullscreen/maximized) | <ACTIVE>(currently active)\n"
-        "--slideshow    -n <seconds>    Slideshow mode plays the next video in a playlist every <seconds>\n"
-        "                               And passes mpv options \"loop loop-playlist\" for convenience\n"
-        "--layer        -l <layer>      Specifies shell surface <layer> to run on (default: background)\n"
-        "--mpv-options  -o <\"options\">  Forwards mpv options (Must be enclosed in quotes \"\")\n"
-        "\n"
-        "* Auto options may vary based on compositor behavior\n"
-        "See the man page for more details\n";
-
-    char *layer_name;
-    int auto_mode = 0;
-
-    int opt;
-    while ((opt = getopt_long(argc, argv, "hdvfpsa:n:l:o:Z:", long_options, NULL)) != -1) {
-
-        switch (opt) {
-            case 'h':
-                fprintf(stdout, "%s", usage);
-                exit(EXIT_SUCCESS);
-            case 'd':
-                SHOW_OUTPUTS = true;
-                state->monitor = "";
-                return;
-            case 'v':
-                VERBOSE += 1;
-                break;
-            case 'f':
-                if (fork() > 0)
-                    exit(EXIT_SUCCESS);
-
-                fclose(stdout);
-                fclose(stderr);
-                fclose(stdin);
-                break;
-            case 'p':
-                halt_info.auto_pause = 1;
-
-                if (halt_info.auto_stop) {
-                    cflp_warning("You cannot use auto-stop and auto-pause together");
-                    halt_info.auto_stop = 0;
-                }
-                break;
-            case 's':
-                halt_info.auto_stop = 1;
-
-                if (halt_info.auto_pause) {
-                    cflp_warning("You cannot use auto-pause and auto-stop together");
-                    halt_info.auto_pause = 0;
-                }
-                break;
-            case 'a':
-                if (strcasecmp(optarg, "full") == 0) auto_mode = 2;
-                else if (strcasecmp(optarg, "max") == 0) auto_mode = 3;
-                else if (strcasecmp(optarg, "active") == 0) auto_mode = 4;
-                else {
-                    cflp_error("FULL, MAX, or ACTIVE was not selected for the auto-mode\n");
-                    exit(EXIT_FAILURE);
-                }
-                break;
-            case 'n':
-                SLIDESHOW_TIME = atoi(optarg);
-                if (SLIDESHOW_TIME == 0)
-                    cflp_warning("0 or invalid time set for slideshow\n"
-                                            "Please use a positive integer");
-                break;
-            case 'l':
-                layer_name = strdup(optarg);
-                if (layer_name == NULL) {
-                    state->surface_layer = ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND;
-                } else if (strcasecmp(layer_name, "top") == 0) {
-                    state->surface_layer = ZWLR_LAYER_SHELL_V1_LAYER_TOP;
-                } else if (strcasecmp(layer_name, "bottom") == 0) {
-                    state->surface_layer = ZWLR_LAYER_SHELL_V1_LAYER_BOTTOM;
-                } else if (strcasecmp(layer_name, "background") == 0) {
-                    state->surface_layer = ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND;
-                } else if (strcasecmp(layer_name, "overlay") == 0) {
-                    state->surface_layer = ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY;
-                } else {
-                    cflp_error("%s is not a shell surface layer\n"
-                                      "Your options are: top, bottom, background and overlay", layer_name);
-                    exit(EXIT_FAILURE);
-                }
-
-                free(layer_name);
-                break;
-            case 'o':
-                mpv_options = strdup(optarg);
-                // Split options by newline handling quotes and escaped characters
-                bool in_single_quotes = 0, in_double_quotes = 0, escape_next_char = 0;
-                int write_index = 0;
-                for (uint i = 0; mpv_options[i] != '\0'; i++) {
-                    if (escape_next_char) {
-                        mpv_options[write_index++] = mpv_options[i];
-                        escape_next_char = 0;
-                        continue;
-                    }
-
-                    switch (mpv_options[i]) {
-                        case '\\':
-                            if (!in_single_quotes) {
-                                escape_next_char = 1;
-                            } else {
-                                mpv_options[write_index++] = mpv_options[i];
-                            }
-                            break;
-                        case '"':
-                            if (!in_single_quotes)
-                                in_double_quotes = !in_double_quotes;
-                            mpv_options[write_index++] = mpv_options[i];
-                            break;
-                        case '\'':
-                            if (!in_double_quotes)
-                                in_single_quotes = !in_single_quotes;
-                            mpv_options[write_index++] = mpv_options[i];
-                            break;
-                        case ' ':
-                            if (!in_single_quotes && !in_double_quotes) {
-                                mpv_options[write_index++] = '\n'; // Replace space with newline
-                            } else {
-                                mpv_options[write_index++] = mpv_options[i];
-                            }
-                            break;
-                        default:
-                            mpv_options[write_index++] = mpv_options[i];
-                            break;
-                    }
-                }
-                mpv_options[write_index] = '\0';
-                break;
-            case 'Z': // Hidden option to recover video pos after stopping
-                halt_info.save_info = strdup(optarg);
-                break;
-        }
-    }
-
-    if (VERBOSE)
-        cflp_info("Verbose Level %i enabled", VERBOSE);
-
-    // Put in auto_mode after loop to allow out of order options
-    if (auto_mode != 0) {
-        if (halt_info.auto_pause) {
-            halt_info.auto_pause = auto_mode;
-        } else if (halt_info.auto_stop) {
-            halt_info.auto_stop = auto_mode;
-        } else {
-            cflp_error("The auto-mode option requires either auto-pause or auto-stop to be enabled\n");
-            exit(EXIT_FAILURE);
-        }
-    }
-
-    // Need at least a output and file or playlist file
-    char *playlist_opt_pointer;
-    if ((playlist_opt_pointer = strstr(mpv_options, "--playlist=")) != NULL) {
-
-        // cut out mpv "--playlist=/my/list.txt" option from mpv_options as video_path, cut out "--playlist="  later
-        video_path = strtok(strdup(playlist_opt_pointer), "\n");
-
-        // remove mpv "--playlist=" option to avoid "The playlist option can't be used in a config file."
-        char *playlist_opt_pointer_tail = playlist_opt_pointer + strlen(video_path);
-        memmove(playlist_opt_pointer, playlist_opt_pointer_tail, strlen(playlist_opt_pointer_tail)+1);
-
-        if (optind >= argc) {
-            cflp_error("Not enough args passed\n"
-                              "Please set output");
-            fprintf(stderr, "%s", usage);
-            exit(EXIT_FAILURE);
-        }
-    } else if (optind+1 >= argc) {
-        cflp_error("Not enough args passed\n"
-                          "Please set output and url|path filename");
-        fprintf(stderr, "%s", usage);
-        exit(EXIT_FAILURE);
-    }
-
-    state->monitor = strdup(argv[optind]);
-    if (!video_path)
-        video_path = strdup(argv[optind+1]);
-}
-
-static void check_paper_processes() {
-    // Check for other wallpaper process running
-    const char *other_wallpapers[] = {"swaybg", "glpaper", "hyprpaper", "wpaperd", "swww-daemon"};
-    char wallpaper_sbuffer[64] = {0};
-
-    for (uint i=0; i < sizeof(other_wallpapers) / sizeof(other_wallpapers[0]); i++) {
-        snprintf(wallpaper_sbuffer, sizeof(wallpaper_sbuffer), "pidof %s > /dev/null", other_wallpapers[i]);
-
-        if (!system(wallpaper_sbuffer))
-            cflp_warning("%s is running. This may block mpvpaper from being seen.", other_wallpapers[i]);
-    }
-}
 
 int main(int argc, char **argv) {
-    signal(SIGINT, handle_signal);
-    signal(SIGQUIT, handle_signal);
-    signal(SIGTERM, handle_signal);
-
-
-
+    setbuf(stdout, NULL);
+    if (argc != 5 && argc != 6) return 2;
+    online = !strcmp(argv[1], "stream");
+    volume = argv[2];
+    loop_video = !strcmp(argv[3], "loop");
+    software = !strcmp(argv[4], "cpu");
+    if ((!online && strcmp(argv[1], "local")) ||
+        (!loop_video && strcmp(argv[3], "once")) ||
+        (!software && strcmp(argv[4], "gpu")) ||
+        !*volume || strlen(volume) > 3 || strspn(volume, "0123456789") != strlen(volume) ||
+        atoi(volume) > 100) return 2;
+    if (argc == 6) return !strcmp(argv[5], "--self-test") ? self_test() : 2;
     struct wl_state state = {0};
     wl_list_init(&state.outputs);
-    wl_list_init(&state.toplevel_handles);
-
-    parse_command_line(argc, argv, &state);
-
-    if (halt_info.auto_stop || halt_info.stoplist)
-        copy_argv(argc, argv);
-
-    threads[0] = pthread_self(); // Assign main thread
+    state.surface_layer = ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND;
 
     // Create eventfd for checking render_update_callback()
     wakeup_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK | EFD_SEMAPHORE);
@@ -1440,7 +624,7 @@ int main(int argc, char **argv) {
         init_egl(&state);
         if (VERBOSE)
             cflp_success("EGL initialized");
-        init_mpv(&state);
+        init_mpv();
         init_threads();
         if (VERBOSE)
             cflp_success("MPV initialized");
@@ -1496,11 +680,6 @@ int main(int argc, char **argv) {
         if (wl_display_dispatch_pending(state.display) == -1)
             break;
 
-        if (halt_info.stop_render_loop) {
-            halt_info.stop_render_loop = 0;
-            sleep(2); // Wait at least 2 secs to be killed
-        }
-
         // MPV is ready to draw a new frame
         if (fds[1].revents & POLLIN) {
             // Empty the eventfd
@@ -1532,7 +711,7 @@ int main(int argc, char **argv) {
                     // Avoid crash when output is destroyed
                     if (output->egl_window && output->egl_surface) {
                         if (VERBOSE == 2)
-                            cflp_info("MPV is ready to render the next frame for %s", output->name);
+                            cflp_info("MPV ready");
                         render(output);
                     }
                 } else {

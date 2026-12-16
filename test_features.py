@@ -1,7 +1,7 @@
 """Offline regression tests for focus, playback decisions and GitHub updates."""
 from dataclasses import replace
 import hashlib
-from io import BytesIO
+import sandbox
 import itertools
 import os
 from pathlib import Path
@@ -46,7 +46,7 @@ class Decisions(unittest.TestCase):
         self.assertFalse(o.failed)
         o.deliver(p, True)
         self.assertEqual(changed.call_count, 2)
-        with patch.object(a.subprocess, 'Popen', side_effect=FileNotFoundError()):
+        with patch.object(a.sandbox, 'launch', side_effect=FileNotFoundError()):
             o.start()
         self.assertTrue(o.failed)
         changed.assert_called_with(False, True)
@@ -111,7 +111,7 @@ class FeatureUI(unittest.TestCase):
         w = self.w
         p = self.begin(str(self.video))
         w.ready(p)
-        with patch.object(a.subprocess, 'Popen', side_effect=OSError):
+        with patch.object(a.sandbox, 'launch', side_effect=OSError):
             w.auto_buttons['video'].clicked()
         self.assertIn(w.tr('no_focus'), w.status.get_text())
         self.assertEqual(w.mode_sent, a.PLAY)
@@ -125,7 +125,7 @@ class FeatureUI(unittest.TestCase):
         path = Path(self.temp.name) / 'Hearth-1.0.2-amd64.deb'
         with patch.object(w, 'update_prompt', return_value=False) as prompt, \
                 patch.object(w, 'close_app') as close, patch.object(w, 'check_update') as fetch, \
-                patch.object(hearth, 'open_installer') as launch:
+                patch.object(u, 'verify_bytes'), patch.object(hearth, 'open_installer') as launch:
             w.update_result(None, None, None)
             self.assertEqual(prompt.call_args.args[0], w.tr('up_to_date'))
             w.update_result(None, r, None)
@@ -191,33 +191,33 @@ class Updates(unittest.TestCase):
     def test_integrity_before_installation(self):
         r = u.parse_release(self.meta, '1.0.1')
         with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, XDG_CACHE_HOME=root), \
-                patch.object(u, 'verify_control') as verify, patch.object(u, 'request') as get:
-            get.return_value = BytesIO(self.payload)
+                patch.object(u, 'verify_control') as verify, patch.object(sandbox, 'worker') as worker:
+            worker.side_effect = lambda *a, work, **kw: (work/'download.deb').write_bytes(self.payload)
             out = u.download(r)
             self.assertEqual(out.read_bytes(), self.payload)
             self.assertEqual(out.stat().st_mode & 0o777, 0o600)
             verify.assert_called_once()
             verify.reset_mock()
             for data in (b'Fixture', b'fixtur', b'fixture!'):
-                get.return_value = BytesIO(data)
+                worker.side_effect = lambda *a, work, **kw: (work/'download.deb').write_bytes(data)
                 with self.assertRaises(ValueError):
                     u.download(r)
                 self.assertEqual(out.read_bytes(), self.payload)
             verify.assert_not_called()
             verify.side_effect = ValueError('Unexpected package')
-            get.return_value = BytesIO(self.payload)
+            worker.side_effect = lambda *a, work, **kw: (work/'download.deb').write_bytes(self.payload)
             with self.assertRaises(ValueError):
                 u.download(replace(r, version='1.0.11'))
             self.assertEqual(list(out.parent.iterdir()), [out])
 
     def test_control_fields(self):
-        with patch.object(u.subprocess, 'run') as run:
+        with patch.object(sandbox, 'worker') as run:
             for name, arch, version in [('other', 'amd64', '1.0.10'), ('hearth-wallpaper', 'arm64', '1.0.10'),
                                         ('hearth-wallpaper', 'amd64', '1.0.1')]:
-                run.return_value.stdout = f'Package: {name}\nArchitecture: {arch}\nVersion: {version}\n'
+                run.return_value = dict(Package=name, Architecture=arch, Version=version)
                 with self.assertRaises(ValueError):
                     u.verify_control('test.deb', '1.0.10')
-            run.return_value.stdout = 'Package: hearth-wallpaper\nArchitecture: amd64\nVersion: 1.0.10-1\n'
+            run.return_value = dict(Package='hearth-wallpaper', Architecture='amd64', Version='1.0.10-1')
             u.verify_control('test.deb', '1.0.10')
 
 

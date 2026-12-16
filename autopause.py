@@ -1,5 +1,5 @@
 """Non-blocking window focus observer for COSMIC and wlr foreign toplevel."""
-import subprocess
+import sandbox
 import threading
 from gi.repository import GLib
 
@@ -29,9 +29,8 @@ class Observer:
             return
         self.failed = False
         try:
-            proc = subprocess.Popen([str(self.path)], stdin=subprocess.DEVNULL,
-                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-        except OSError:
+            proc = sandbox.launch("focus", ["/app/focus-monitor"])
+        except (OSError, sandbox.IsolationError):
             self.failed = True
             self.changed(False, True)
             return
@@ -40,7 +39,7 @@ class Observer:
 
     def read(self, proc):
         with proc.stdout as pipe:
-            for line in pipe:
+            for line in iter(lambda: pipe.readline(16), b""):
                 if line in (b"0\n", b"1\n"):
                     GLib.idle_add(self.event, proc, line == b"1\n")
         proc.wait()
