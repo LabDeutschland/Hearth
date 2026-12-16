@@ -238,7 +238,10 @@ def worker(profile, params, **options):
     if not isinstance(reply, dict):
         raise IsolationError()
     if reply.get("error"):
-        raise ValueError("Worker rejected request")
+        kind = reply.get("kind", "")
+        if not isinstance(kind, str) or not kind.isascii() or not kind.isalpha() or len(kind) > 40:
+            kind = "Error"
+        raise ValueError(f"{profile} {kind} {int(reply.get('code', 0))} at {int(reply.get('line', 0))}")
     return reply
 
 

@@ -202,7 +202,6 @@ static void set_init_mpv_options(bool testing) {
     option("audio-file-auto", "no");
     option("osd-level", "0");
     option("panscan", "1");
-    option("background-color", "#00000000");
     option("volume", volume);
     option("loop-file", loop_video ? "inf" : "no");
     option("hwdec", software ? "no" : "auto-safe");

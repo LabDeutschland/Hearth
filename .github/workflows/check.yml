@@ -15,7 +15,7 @@ jobs:
           persist-credentials: false
       - run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc dpkg-dev libmpv-dev libegl-dev libwayland-dev libwayland-bin wayland-protocols python3-gi gir1.2-gtk-3.0 librsvg2-common libseccomp2 bubblewrap xvfb xauth gpgv python3-cryptography
+          sudo apt-get install -y --no-install-recommends gcc dpkg-dev libmpv-dev libegl-dev libwayland-dev libwayland-bin wayland-protocols python3-gi gir1.2-gtk-3.0 librsvg2-common libseccomp2 bubblewrap xvfb xauth gpgv sway pulseaudio pulseaudio-utils libgl1-mesa-dri libegl-mesa0
       - run: bash package.sh
       - name: Allow Bubblewrap user namespaces on the disposable Ubuntu runner
         run: |
@@ -34,3 +34,10 @@ jobs:
         if: always() && github.ref == 'refs/heads/hearth-1.0.2'
       - run: xvfb-run -a /usr/bin/python3 -m unittest -v
         if: always()
+      - run: bash ci-wayland.sh
+        if: always()
+      - name: Check packaged CLI and dependencies
+        run: |
+          sudo apt-get install -y --no-install-recommends "$PWD/../Hearth-1.0.2-amd64.deb"
+          hearth --version
+          hearth --self-test

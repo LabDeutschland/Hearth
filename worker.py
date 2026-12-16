@@ -56,6 +56,12 @@ def work(profile):
 if __name__ == "__main__":
     try:
         answer = work(sys.argv[1])
-    except Exception:
-        answer = {"error": True}
+    except Exception as exc:
+        # Keep diagnostics useful without forwarding URLs, server messages or paths.
+        import traceback
+        frames = traceback.extract_tb(exc.__traceback__)
+        line = next((f.lineno for f in reversed(frames) if f.filename.startswith("/app/")), 0)
+        code = getattr(exc, "code", 0)
+        answer = {"error": True, "kind": type(exc).__name__, "line": line,
+                  "code": code if type(code) is int else 0}
     print(json.dumps(answer))
