@@ -1,0 +1,21 @@
+name: Hearth checks
+on:
+  push:
+    branches: [main, hearth-1.0.2]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  ubuntu:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc dpkg-dev libmpv-dev libegl-dev libwayland-dev libwayland-bin wayland-protocols python3-gi gir1.2-gtk-3.0 librsvg2-common libseccomp2 bubblewrap xvfb xauth gpgv python3-cryptography
+      - run: bash package.sh
+      - run: xvfb-run -a /usr/bin/python3 -m unittest -v
+      - run: /usr/bin/python3 smoke.py
